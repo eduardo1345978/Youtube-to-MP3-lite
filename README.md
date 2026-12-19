@@ -28,7 +28,7 @@ Robený pre dedka – veľké tlačidlá, nič zbytočné, všetko na jednom mie
 
 ## Stiahnuť hotový program
 
-Najjednoduchšie: v **[Releases](../../releases/latest)** stiahni `YouTube na MP3 - Instalator.exe` a spusti ho.
+Najjednoduchšie: v **[Releases](../../releases/latest)** stiahni `YouTube-na-MP3-Instalator.exe` a spusti ho.
 Python ani nič iné netreba.
 
 Inštalátor sa zostavuje sám cez GitHub Actions ([`build.yml`](.github/workflows/build.yml)):

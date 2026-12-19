@@ -91,19 +91,21 @@ jobs:
           YTDLP: ${{ steps.verzia.outputs.ytdlp }}
         run: |
           cat > poznamky.md <<EOF
-          **Stiahni \`YouTube na MP3 - Instalator.exe\`** a spusti ho. Nainštaluje sa ako normálny program
+          **Stiahni \`YouTube-na-MP3-Instalator.exe\`** a spusti ho. Nainštaluje sa ako normálny program
           (ponuka Štart, ikona na ploche), bez práv administrátora. Windows 10 / 11, 64-bit.
 
           Ak vyskočí modré okno SmartScreen: **Ďalšie informácie → Spustiť aj tak**.
 
           Verzia programu: $CISLO · yt-dlp: $YTDLP · zostavené: $(date -u '+%Y-%m-%d %H:%M') UTC
           EOF
+          # GitHub by v názve nahradil medzery bodkami -> premenujeme
+          cp "YouTube na MP3 - Instalator.exe" "YouTube-na-MP3-Instalator.exe"
           if [[ "$VYDANIE" == "najnovsia" ]]; then
             # vydanie "najnovsia" sa zakaždým vytvorí nanovo z aktuálneho kódu
             gh release delete najnovsia --cleanup-tag --yes || true
-            gh release create najnovsia "YouTube na MP3 - Instalator.exe" \
+            gh release create najnovsia "YouTube-na-MP3-Instalator.exe" \
               --title "Najnovšia verzia (yt-dlp $YTDLP)" --notes-file poznamky.md --target "$GITHUB_SHA" --latest
           else
-            gh release create "$VYDANIE" "YouTube na MP3 - Instalator.exe" \
+            gh release create "$VYDANIE" "YouTube-na-MP3-Instalator.exe" \
               --title "YouTube na MP3 $CISLO" --notes-file poznamky.md
           fi
