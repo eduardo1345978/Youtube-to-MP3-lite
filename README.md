@@ -1,0 +1,98 @@
+# YouTube na MP3
+
+Jednoduchý program pre Windows, ktorý vyhľadá hudbu na YouTube, dovolí si ju vypočuť
+a uloží ju na USB kľúč tak, aby ju zahralo autorádio.
+Robený pre dedka – veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
+
+![Hlavné okno](obrazky/svetly.png)
+
+## Čo vie
+
+- **Hľadanie pesničiek aj celých albumov** – alebo stačí vložiť odkaz z YouTube (aj bez `https://`).
+- **Ukážka priamo v programe** – pauza, posúvanie, ← → o 10 sekúnd.
+- **Formáty pre auto** – MP3, MP3 320 kbps, M4A, FLAC, WAV.
+- **Rovnaká hlasitosť** všetkých pesničiek (ffmpeg `loudnorm`, −14 LUFS), netreba stále krútiť hlasitosťou.
+- **Fronta** – kým sa sťahuje, dá sa hľadať ďalej. Sťahovanie sa dá kedykoľvek zrušiť.
+- **Záložka Na kľúči** – čo už na kľúči je, vypočutie aj mazanie. Pri výsledkoch hľadania je napísané **„✓ už máš“**.
+- **Voľné miesto** a odhad, koľko pesničiek sa ešte zmestí.
+- **USB kľúč sa nájde sám**, dá sa aj bezpečne odobrať priamo z programu.
+- Albumy idú do vlastného priečinka, skladby sú očíslované **01, 02…**, názvy sú bez diakritiky (staršie rádiá ju nevedia).
+- **Tmavý režim**, **väčšie písmo**, **história hľadania**, obrázky pesničiek a albumov.
+- **Bezpečné** – berie len odkazy z YouTube, nikdy neprepíše existujúci súbor, pred mazaním sa pýta.
+
+| Tmavý režim | Na kľúči |
+|---|---|
+| ![Tmavý režim](obrazky/tmavy.png) | ![Na kľúči](obrazky/na-kluci.png) |
+
+## Inštalácia
+
+1. Nainštaluj [Python](https://www.python.org/downloads/) – pri inštalácii zaškrtni **„Add python.exe to PATH“**.
+2. Spusti **`1 - Instaluj.bat`** – nainštaluje knižnice (yt-dlp, ffmpeg, deno, pygame, Pillow).
+3. Spusti **`2 - Spusti.bat`** – pri každom štarte aktualizuje yt-dlp a otvorí program.
+
+### Vlastná aplikácia s inštalátorom
+
+**`3 - Vyrob aplikaciu.bat`** zabalí program cez PyInstaller a cez [Inno Setup](https://jrsoftware.org/isinfo.php)
+vyrobí `YouTube na MP3 - Instalator.exe`. Ten sa dá skopírovať na iný počítač (Windows 10 / 11, 64-bit)
+a nainštaluje sa ako normálny program – ponuka Štart, ikona na ploche, odinštalovanie v Nastaveniach.
+Python na cieľovom počítači netreba.
+
+Aby program nevyzeral pre antivírusy podozrivo, balí sa ako priečinok (`--onedir`), bez UPX kompresie,
+s údajmi o autorovi a verzii (`verzia.txt`) a inštaluje sa bez práv administrátora.
+Okno SmartScreen pri prvom spustení môže aj tak vyskočiť (program nie je digitálne podpísaný) –
+stačí **Ďalšie informácie → Spustiť aj tak**.
+
+> Keď YouTube niečo zmení a sťahovanie prestane fungovať, stačí znova spustiť `3 - Vyrob aplikaciu.bat`
+> (stiahne najnovšie yt-dlp).
+
+## Klávesové skratky
+
+| Skratka | Čo urobí |
+|---|---|
+| `Ctrl+F` | písať do vyhľadávania |
+| `Enter` | hľadať / vybrať riadok |
+| `↑` `↓` | pohyb v zozname |
+| `Medzerník` | vypočuť / zastaviť ukážku |
+| `←` `→` | ukážka o 10 s späť / dopredu |
+| `Ctrl+Enter` | stiahnuť (na záložke Na kľúči zmazať) |
+| `Ctrl+A` | vybrať všetko |
+| `Esc` | zastaviť ukážku / zrušiť výber |
+| `Ctrl+1` / `2` / `3` | Pesničky / Albumy / Na kľúči |
+| `Ctrl+D` | tmavý režim |
+| `Ctrl +` / `Ctrl −` | väčšie / menšie písmo |
+| `F1` | zoznam skratiek |
+| `Ctrl+Shift+R` | rozšírený režim |
+
+## Rozšírený režim
+
+Skryté okno (`Ctrl+Shift+R`) na pomoc na diaľku:
+
+- **Nastavenia** – zjednotenie hlasitosti a jej cieľ, diakritika v názvoch, číslovanie albumov,
+  názov priečinka na kľúči, počet výsledkov hľadania.
+- **Diagnostika** – verzie súčastí, kľúč, voľné miesto; tlačidlo **Kopírovať diagnostiku**.
+- **Test YouTube** a **Aktualizovať yt-dlp**.
+- **Záznam** – chyby aj s detailmi sa zapisujú do `%APPDATA%\YouTubeNaMP3\zaznam.txt`.
+
+![Rozšírený režim](obrazky/rozsirene.png)
+
+## Ako to funguje
+
+| Časť | Na čo |
+|---|---|
+| `tkinter` + `ttk` | okno v štýle Windows 10, svetlé aj tmavé |
+| [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) + `deno` | vyhľadávanie a sťahovanie z YouTube |
+| `ffmpeg` (`imageio-ffmpeg`) | prevod formátov, rovnaká hlasitosť, ukážka |
+| `pygame-ce` | prehrávač ukážky |
+| `Pillow` | obrázky v zozname |
+| vlákna + `queue` | pomalé veci bežia bokom, okno nezamrzne |
+
+Všetko je v jednom súbore [`youtube_na_mp3.pyw`](youtube_na_mp3.pyw), s komentármi po slovensky.
+
+## Upozornenie
+
+Program je na súkromné použitie. Sťahuj len to, na čo máš právo – podmienky YouTube sťahovanie
+bez ich súhlasu nepovoľujú a väčšina hudby je chránená autorským právom.
+
+## Licencia
+
+[GPL-3.0](LICENSE) © 2026 Šimon Brtáň

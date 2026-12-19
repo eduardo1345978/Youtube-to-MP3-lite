@@ -1,0 +1,1864 @@
+# -*- coding: utf-8 -*-
+"""
+YouTube na MP3
+Vyhľadá pesničky alebo celé albumy na YouTube, dovolí si ich vypočuť
+a stiahne ich na USB kľúč vo formáte, ktorý zahrá autorádio.
+
+Časti programu:
+  1. tkinter + ttk -> okno v štýle Windows 10 (svetlé aj tmavé)
+  2. yt-dlp        -> vyhľadávanie a sťahovanie z YouTube
+  3. ffmpeg        -> prevod formátov + rovnaká hlasitosť (filter loudnorm)
+  4. pygame        -> prehrávač ukážky (pauza, posúvanie)
+  5. Pillow        -> obrázky pesničiek a albumov v zozname
+  6. vlákna+queue  -> pomalé veci bežia "bokom", aby okno nezamrzlo
+  7. logging       -> záznam chýb do súboru (pre rozšírený režim)
+
+Skryté: Ctrl+Shift+R otvorí rozšírený režim (nastavenia, diagnostika, záznam).
+"""
+
+import os
+import re
+import sys
+import json
+import shutil
+import string
+import ctypes
+import queue
+import logging
+import logging.handlers
+import platform
+import tempfile
+import threading
+import subprocess
+import unicodedata
+import webbrowser
+import urllib.request
+from io import BytesIO
+from urllib.parse import quote_plus, urlparse
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk, messagebox, filedialog
+
+NAZOV = "YouTube na MP3"
+VERZIA = "1.1.0"
+
+try:
+    import yt_dlp
+    from yt_dlp.utils import DownloadCancelled
+    import imageio_ffmpeg
+except ImportError:
+    tk.Tk().withdraw()
+    messagebox.showerror(NAZOV, "Chýbajú súčasti. Najprv spusti  1 - Instaluj.bat")
+    sys.exit(1)
+
+# nepovinné súčasti – bez nich program beží, len bez ukážky / obrázkov
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+try:
+    import pygame
+except ImportError:
+    pygame = None
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = ImageTk = None
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+BEZ_OKNA = 0x08000000 if os.name == "nt" else 0    # ffmpeg nebude blikať čiernym oknom
+
+# Formáty: (názov, kodek, kvalita, prípona, MB na minútu – na odhad miesta)
+FORMATY = [
+    ("MP3",          "mp3",  "192", "mp3",  1.45),
+    ("MP3 320 kbps", "mp3",  "320", "mp3",  2.4),
+    ("M4A",          "m4a",  "192", "m4a",  1.45),
+    ("FLAC",         "flac", None,  "flac", 5.5),
+    ("WAV",          "wav",  None,  "wav",  10.1),
+]
+ZVUKOVE = (".mp3", ".m4a", ".flac", ".wav", ".wma", ".ogg", ".aac")
+
+POVOLENE_STRANKY = ("youtube.com", "youtu.be")       # bezpečnosť: iné odkazy neberieme
+OBRAZOK = (64, 36)                                     # veľkosť náhľadu v zozname (16:9)
+
+# Nastavenia rozšíreného režimu a ich predvolené hodnoty
+PREDVOLBY = {
+    "hlasitost": True,      # zjednotiť hlasitosť
+    "lufs": -14,            # cieľová hlasitosť (Spotify/YouTube používajú -14)
+    "priecinok": "Hudba",   # priečinok na kľúči
+    "diakritika": True,     # odstrániť diakritiku z názvov súborov
+    "cislovanie": True,     # 01, 02... pred skladbami albumu
+    "pocet": 20,            # počet výsledkov vyhľadávania
+}
+
+SKRATKY = [
+    ("Ctrl+F", "písať do vyhľadávania"),
+    ("Enter", "hľadať / vybrať riadok"),
+    ("↑  ↓", "pohyb v zozname"),
+    ("Medzerník", "vypočuť / zastaviť ukážku"),
+    ("←  →", "ukážka o 10 s späť / dopredu"),
+    ("Ctrl+Enter", "stiahnuť (na záložke Na kľúči zmazať)"),
+    ("Ctrl+A", "vybrať všetko"),
+    ("Esc", "zastaviť ukážku / zrušiť výber"),
+    ("Ctrl+1 / 2 / 3", "Pesničky / Albumy / Na kľúči"),
+    ("Ctrl+D", "tmavý režim"),
+    ("Ctrl + / Ctrl -", "väčšie / menšie písmo"),
+    ("F1", "tento zoznam skratiek"),
+    ("Ctrl+Shift+R", "rozšírený režim"),
+]
+
+
+# ---------------------------------------------------------------------------
+# Nastavenia a záznam (súbory v %APPDATA%\YouTubeNaMP3)
+# ---------------------------------------------------------------------------
+PRIECINOK_NASTAVENI = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "YouTubeNaMP3")
+SUBOR_NASTAVENI = os.path.join(PRIECINOK_NASTAVENI, "nastavenia.json")
+SUBOR_ZAZNAMU = os.path.join(PRIECINOK_NASTAVENI, "zaznam.txt")
+
+log = logging.getLogger("ytmp3")
+
+
+def nastav_zaznam():
+    """Všetko dôležité (a hlavne chyby) sa zapisuje do zaznam.txt – max. 2 × 300 kB."""
+    try:
+        os.makedirs(PRIECINOK_NASTAVENI, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(SUBOR_ZAZNAMU, maxBytes=300_000, backupCount=1,
+                                                 encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        log.addHandler(h)
+        log.setLevel(logging.INFO)
+    except Exception:
+        pass
+
+
+def nacitaj_nastavenia():
+    try:
+        with open(SUBOR_NASTAVENI, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def uloz_nastavenia(data):
+    try:
+        os.makedirs(PRIECINOK_NASTAVENI, exist_ok=True)
+        with open(SUBOR_NASTAVENI, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        log.exception("Nastavenia sa nepodarilo uložiť")
+
+
+def najdi_deno():
+    """Nájde deno. V .exe verzii leží priamo vedľa programu (sys._MEIPASS)."""
+    meno = "deno.exe" if os.name == "nt" else "deno"
+    if getattr(sys, "frozen", False):
+        cesta = os.path.join(sys._MEIPASS, meno)
+        if os.path.isfile(cesta):
+            return cesta
+    try:
+        import deno
+        return deno.find_deno_bin()
+    except Exception:
+        return shutil.which("deno")
+
+
+def zakladne_nastavenia():
+    n = {"quiet": True, "noprogress": True, "no_warnings": True}
+    deno = najdi_deno()
+    if deno:
+        n["js_runtimes"] = {"deno": {"path": deno}}
+    return n
+
+
+# ---------------------------------------------------------------------------
+# Pomocné funkcie
+# ---------------------------------------------------------------------------
+def je_youtube(odkaz):
+    host = (urlparse(odkaz).hostname or "").lower()
+    return any(host == s or host.endswith("." + s) for s in POVOLENE_STRANKY)
+
+
+def najdi_usb_kluce():
+    """Vráti zoznam USB kľúčov: [('E:\\', 'KINGSTON'), ...]."""
+    kluce = []
+    if os.name != "nt":
+        return kluce
+    k32 = ctypes.windll.kernel32
+    maska = k32.GetLogicalDrives()              # každý bit = jedno písmeno disku
+    for i, pismeno in enumerate(string.ascii_uppercase):
+        if not maska & (1 << i):
+            continue
+        koren = f"{pismeno}:\\"
+        if k32.GetDriveTypeW(koren) == 2:       # 2 = vymeniteľný disk (USB kľúč)
+            nazov = ctypes.create_unicode_buffer(261)
+            if k32.GetVolumeInformationW(koren, nazov, 261, None, None, None, None, 0):
+                kluce.append((koren, nazov.value or "USB kľúč"))
+    return kluce
+
+
+def odober_kluc(pismeno):
+    """Bezpečne odoberie USB kľúč (ako ikonka pri hodinách)."""
+    prikaz = ("(New-Object -ComObject Shell.Application).Namespace(17)"
+              f".ParseName('{pismeno}:').InvokeVerb('Eject')")
+    subprocess.run(["powershell", "-NoProfile", "-Command", prikaz],
+                   creationflags=BEZ_OKNA, timeout=30)
+
+
+def ciste_meno(text, bez_diakritiky=True, max_dlzka=60):
+    """
+    Bezpečný názov súboru. Autorádiá nemajú rady diakritiku: 'Čerešničky' -> 'Ceresnicky'.
+    S bez_diakritiky=False ostane 'Čerešničky', odstránia sa len zakázané znaky.
+    """
+    if bez_diakritiky:
+        text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+        povolene = set(string.ascii_letters + string.digits + " -_.,()&'")
+        text = "".join(z for z in text if z in povolene)
+    else:
+        text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", text)
+    text = " ".join(text.split())
+    return text[:max_dlzka].strip(" .") or "pesnicka"
+
+
+def porovnavacie_meno(meno):
+    """'03 Goralska zabava (2)' -> 'goralska zabava' – na zistenie, či už pesničku máme."""
+    meno = re.sub(r"^\d{1,3} ", "", meno)
+    meno = re.sub(r" \(\d+\)$", "", meno)
+    return meno.lower().strip()
+
+
+def volne_meno(priecinok, meno, pripona):
+    """Ak súbor už existuje, pridá (2), (3)... aby sa nič neprepísalo."""
+    cesta = os.path.join(priecinok, f"{meno}.{pripona}")
+    n = 2
+    while os.path.exists(cesta):
+        cesta = os.path.join(priecinok, f"{meno} ({n}).{pripona}")
+        n += 1
+    return cesta
+
+
+def cas(sekundy):
+    if not sekundy:
+        return ""
+    s = int(sekundy)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def velkost(bajty):
+    for jednotka in ("B", "kB", "MB", "GB"):
+        if bajty < 1024 or jednotka == "GB":
+            return f"{bajty:.1f} {jednotka}".replace(".0 ", " ").replace(".", ",")
+        bajty /= 1024
+
+
+def subory_na_kluci(priecinok):
+    """Všetky pesničky v priečinku na kľúči (aj v podpriečinkoch albumov)."""
+    vysledok = []
+    if not priecinok or not os.path.isdir(priecinok):
+        return vysledok
+    for koren, _, subory in os.walk(priecinok):
+        for s in sorted(subory):
+            if s.lower().endswith(ZVUKOVE):
+                cesta = os.path.join(koren, s)
+                album = os.path.relpath(koren, priecinok)
+                vysledok.append({
+                    "nazov": os.path.splitext(s)[0],
+                    "kanal": "" if album == "." else album,
+                    "info": velkost(os.path.getsize(cesta)),
+                    "cesta": cesta,
+                })
+    return vysledok
+
+
+def co_uz_mame(priecinok):
+    """Mená pesničiek a albumov, ktoré už na kľúči sú (na označenie „už máš“)."""
+    pesnicky, albumy = set(), set()
+    for s in subory_na_kluci(priecinok):
+        pesnicky.add(porovnavacie_meno(s["nazov"]))
+        if s["kanal"]:
+            albumy.add(s["kanal"].lower())
+    return pesnicky, albumy
+
+
+# ---------------------------------------------------------------------------
+# Práca s YouTube (všetko beží vo vedľajšom vlákne a výsledky posiela "poštou")
+# ---------------------------------------------------------------------------
+def nahlad_z(e):
+    """Adresa malého obrázka pre výsledok vyhľadávania."""
+    if e.get("ie_key") == "Youtube" or (e.get("id") and len(e.get("id", "")) == 11):
+        return f"https://i.ytimg.com/vi/{e['id']}/mqdefault.jpg"
+    obrazky = e.get("thumbnails") or []
+    return obrazky[-1]["url"] if obrazky else None
+
+
+def vyhladaj(hladane, albumy, pocet, posta):
+    try:
+        n = zakladne_nastavenia()
+        n["extract_flat"] = "in_playlist"       # len zoznam, nič nesťahujeme
+        n["playlistend"] = pocet
+        if albumy:
+            # rovnaký odkaz ako na YouTube s filtrom "Playlisty"
+            adresa = (f"https://www.youtube.com/results?search_query={quote_plus(hladane)}"
+                      "&sp=EgIQAw%253D%253D")
+        else:
+            adresa = f"ytsearch{pocet}:{hladane}"
+        with yt_dlp.YoutubeDL(n) as ydl:
+            info = ydl.extract_info(adresa, download=False)
+
+        vysledky = []
+        for e in info.get("entries") or []:
+            if not e:
+                continue
+            if albumy:
+                odkaz = e.get("url") or ""
+                if "list=" not in odkaz:
+                    continue
+                pocet_skladieb = e.get("playlist_count")
+                info_text = f"{pocet_skladieb} skladieb" if pocet_skladieb else "album"
+            else:
+                if not e.get("id"):
+                    continue
+                odkaz = f"https://www.youtube.com/watch?v={e['id']}"
+                info_text = cas(e.get("duration"))
+            vysledky.append({
+                "nazov": e.get("title") or "?",
+                "kanal": e.get("channel") or e.get("uploader") or "",
+                "info": info_text,
+                "odkaz": odkaz,
+                "album": albumy,
+                "obrazok": nahlad_z(e),
+            })
+        log.info("Hľadanie %r (%s): %d výsledkov", hladane, "albumy" if albumy else "pesničky", len(vysledky))
+        posta.put(("vysledky", hladane, vysledky))
+    except Exception as chyba:
+        log.exception("Vyhľadávanie %r zlyhalo", hladane)
+        posta.put(("chyba", f"Vyhľadávanie nefunguje:\n{chyba}"))
+
+
+def nacitaj_odkaz(odkaz, posta):
+    """Zistí názov, kanál a dĺžku vloženého odkazu (pesnička alebo playlist/album)."""
+    try:
+        n = zakladne_nastavenia()
+        n["extract_flat"] = "in_playlist"
+        with yt_dlp.YoutubeDL(n) as ydl:
+            info = ydl.extract_info(odkaz, download=False)
+        album = info.get("_type") == "playlist"
+        if album:
+            pocet = info.get("playlist_count") or len([e for e in info.get("entries") or [] if e])
+            info_text = f"{pocet} skladieb" if pocet else "album"
+        else:
+            info_text = cas(info.get("duration"))
+        polozka = {
+            "nazov": info.get("title") or odkaz,
+            "kanal": info.get("channel") or info.get("uploader") or "",
+            "info": info_text,
+            "odkaz": odkaz,
+            "album": album,
+            "obrazok": (info.get("thumbnails") or [{}])[-1].get("url") if album else nahlad_z(info),
+        }
+        posta.put(("odkaz", polozka))
+    except Exception as chyba:
+        log.exception("Odkaz %s sa nedal otvoriť", odkaz)
+        posta.put(("chyba", f"Tento odkaz sa nedá otvoriť:\n{chyba}"))
+
+
+def nacitaj_obrazky(polozky, kolo, posta):
+    """Stiahne náhľady a zmenší ich. PhotoImage sa robí až v hlavnom vlákne."""
+    if Image is None:
+        return
+    for i, p in enumerate(polozky):
+        adresa = p.get("obrazok")
+        if not adresa:
+            continue
+        try:
+            with urllib.request.urlopen(adresa, timeout=8) as r:
+                obr = Image.open(BytesIO(r.read())).convert("RGB")
+            s, v = obr.size                     # orežeme na 16:9 a zmenšíme
+            nova_v = int(s * OBRAZOK[1] / OBRAZOK[0])
+            if nova_v < v:
+                hore = (v - nova_v) // 2
+                obr = obr.crop((0, hore, s, hore + nova_v))
+            obr = obr.resize(OBRAZOK, Image.LANCZOS)
+            posta.put(("obrazok", kolo, i, obr))
+        except Exception:
+            pass
+
+
+def priprav_ukazku(zdroj, je_subor, posta):
+    """
+    Pripraví celú pesničku na vypočutie ako OGG (pygame v ňom vie posúvať).
+    zdroj = odkaz na YouTube (pri albume sa vezme 1. pesnička) alebo súbor na kľúči.
+    """
+    docasny = tempfile.mkdtemp(prefix="yt_ukazka_")
+    try:
+        if je_subor:
+            vstup, nazov = zdroj, os.path.splitext(os.path.basename(zdroj))[0]
+        else:
+            n = zakladne_nastavenia()
+            n.update({"format": "bestaudio/best", "outtmpl": os.path.join(docasny, "zvuk.%(ext)s"),
+                      "playlist_items": "1", "noplaylist": True})
+            with yt_dlp.YoutubeDL(n) as ydl:
+                info = ydl.extract_info(zdroj, download=True)
+            if info and info.get("entries"):
+                info = next((e for e in info["entries"] if e), None)
+            subory = [f for f in os.listdir(docasny) if f.startswith("zvuk.")]
+            if not info or not subory:
+                raise RuntimeError("Ukážku sa nepodarilo načítať.")
+            vstup, nazov = os.path.join(docasny, subory[0]), info.get("title", "")
+
+        ogg = os.path.join(docasny, "ukazka.ogg")
+        subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-i", vstup, "-vn", "-ac", "2", "-ar", "44100",
+                        "-c:a", "libvorbis", "-q:a", "4", ogg], check=True, creationflags=BEZ_OKNA)
+        vypis = subprocess.run([FFMPEG, "-i", ogg], capture_output=True, text=True,
+                               creationflags=BEZ_OKNA).stderr
+        h, m, s = re.search(r"Duration: (\d+):(\d+):([\d.]+)", vypis).groups()
+        dlzka = int(h) * 3600 + int(m) * 60 + float(s)
+        posta.put(("ukazka", ogg, nazov, dlzka, docasny))
+    except Exception as chyba:
+        log.exception("Ukážka %s zlyhala", zdroj)
+        shutil.rmtree(docasny, ignore_errors=True)
+        posta.put(("chyba_ukazky", f"Ukážka nefunguje:\n{chyba}"))
+
+
+class Zrusene(Exception):
+    pass
+
+
+def stiahni_polozku(uloha, posta, zrus):
+    """Stiahne jednu pesničku alebo celý album. Vráti počet uložených súborov."""
+    polozka, cielovy_priecinok, volby = uloha["polozka"], uloha["ciel"], uloha["volby"]
+    _, kodek, kvalita, pripona, _ = FORMATY[uloha["format"]]
+    docasny = tempfile.mkdtemp(prefix="yt_mp3_")
+
+    def pri_stahovani(d):
+        if zrus.is_set():
+            raise DownloadCancelled("Zrušené")          # takto sa dá yt-dlp zastaviť
+        info = d.get("info_dict", {})
+        poradie = ""
+        if info.get("playlist_index") and info.get("n_entries"):
+            poradie = f"  ({info['playlist_index']}/{info['n_entries']})"
+        if d["status"] == "downloading":
+            spolu = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            percent = int(d.get("downloaded_bytes", 0) * 100 / spolu) if spolu else 0
+            posta.put(("priebeh", f"{info.get('title', '')}{poradie}", percent))
+        elif d["status"] == "finished":
+            posta.put(("priebeh", f"Upravujem zvuk{poradie}", 100))
+
+    prevod = {"key": "FFmpegExtractAudio", "preferredcodec": kodek}
+    if kvalita:
+        prevod["preferredquality"] = kvalita
+    spracovanie = [prevod]
+    if kodek != "wav":
+        spracovanie.append({"key": "FFmpegMetadata"})   # názov a interpret do súboru
+
+    n = zakladne_nastavenia()
+    n.update({
+        "format": "bestaudio/best",
+        "outtmpl": os.path.join(docasny, "%(id)s.%(ext)s"),
+        "ffmpeg_location": FFMPEG,
+        "postprocessors": spracovanie,
+        "progress_hooks": [pri_stahovani],
+        "ignoreerrors": True,                   # keď jedna pesnička albumu zlyhá, ide sa ďalej
+    })
+    if volby["hlasitost"]:
+        # loudnorm zjednotí hlasitosť; vnútorne prevzorkuje zvuk, preto vraciame 44100 Hz
+        n["postprocessor_args"] = {"extractaudio": ["-af", f"loudnorm=I={volby['lufs']}:TP=-1.5:LRA=11",
+                                                    "-ar", "44100"]}
+
+    try:
+        if zrus.is_set():
+            raise Zrusene()
+        try:
+            with yt_dlp.YoutubeDL(n) as ydl:
+                info = ydl.extract_info(polozka["odkaz"], download=True)
+        except DownloadCancelled:
+            raise Zrusene()
+        if not info:
+            raise RuntimeError("Nedá sa stiahnuť (možno len pre Premium alebo s vekovým obmedzením).")
+
+        je_album = info.get("_type") == "playlist"
+        ciel = cielovy_priecinok
+        if je_album:
+            ciel = os.path.join(cielovy_priecinok, ciste_meno(info.get("title", "Album"), volby["diakritika"]))
+        os.makedirs(ciel, exist_ok=True)
+
+        ulozene = 0
+        pesnicky = [e for e in (info.get("entries") or [info]) if e]
+        for i, p in enumerate(pesnicky, start=1):
+            subor = os.path.join(docasny, f"{p['id']}.{pripona}")
+            if not os.path.exists(subor):
+                continue
+            meno = ciste_meno(p.get("title", "pesnicka"), volby["diakritika"])
+            if je_album and volby["cislovanie"]:
+                meno = f"{i:02d} {meno}"     # 01, 02... aby hrali v poradí
+            shutil.move(subor, volne_meno(ciel, meno, pripona))
+            ulozene += 1
+        if ulozene == 0:
+            raise RuntimeError("Nedá sa stiahnuť (možno len pre Premium alebo s vekovým obmedzením).")
+        log.info("Stiahnuté: %s -> %s (%d súborov, %s)", polozka["nazov"], ciel, ulozene, FORMATY[uloha["format"]][0])
+        return ulozene
+    finally:
+        shutil.rmtree(docasny, ignore_errors=True)
+
+
+def stahovac(fronta, posta, zrus):
+    """Beží stále v pozadí: berie úlohy z fronty a sťahuje ich jednu po druhej."""
+    while True:
+        uloha = fronta.get()
+        posta.put(("zacina", uloha))
+        try:
+            pocet = stiahni_polozku(uloha, posta, zrus)
+            posta.put(("hotova", uloha, pocet))
+        except Zrusene:
+            log.info("Zrušené: %s", uloha["polozka"]["nazov"])
+            posta.put(("zrusena", uloha))
+        except Exception as chyba:
+            log.exception("Sťahovanie %s zlyhalo", uloha["polozka"].get("odkaz"))
+            posta.put(("zlyhala", uloha, str(chyba)))
+
+
+def test_youtube(posta):
+    """Rozšírený režim: rýchlo overí, či vyhľadávanie na YouTube funguje."""
+    try:
+        n = zakladne_nastavenia()
+        n["extract_flat"] = "in_playlist"
+        with yt_dlp.YoutubeDL(n) as ydl:
+            info = ydl.extract_info("ytsearch1:test", download=False)
+        ok = bool([e for e in info.get("entries") or [] if e])
+        posta.put(("test", ok, "YouTube funguje ✓" if ok else "YouTube nevrátil žiadny výsledok"))
+    except Exception as chyba:
+        log.exception("Test YouTube zlyhal")
+        posta.put(("test", False, f"Chyba: {chyba}"))
+
+
+def aktualizuj_ytdlp(posta):
+    """Rozšírený režim: aktualizuje yt-dlp cez pip (len keď nebežíme ako .exe)."""
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp[default]"],
+                           capture_output=True, text=True, creationflags=BEZ_OKNA, timeout=300)
+        ok = r.returncode == 0
+        log.info("Aktualizácia yt-dlp: %s", "OK" if ok else r.stderr[-500:])
+        posta.put(("aktualizacia", ok, "Aktualizované – reštartuj program." if ok else r.stderr[-300:]))
+    except Exception as chyba:
+        posta.put(("aktualizacia", False, str(chyba)))
+
+
+# ---------------------------------------------------------------------------
+# Farby: svetlý a tmavý režim (Windows 10). F = práve používané farby.
+# ---------------------------------------------------------------------------
+SVETLA = {
+    "pozadie": "#ffffff", "text": "#1f1f1f", "sivy": "#6b6b6b", "napoveda": "#9a9a9a",
+    "okraj": "#d9d9d9", "pole_okraj": "#c8c8c8",
+    "tlacidlo": "#e5e5e5", "tlacidlo_hover": "#d6d6d6", "tlacidlo_stlacene": "#cccccc",
+    "tlacidlo_vypnute": "#f0f0f0", "text_vypnute": "#a0a0a0",
+    "riadok_vybrany": "#eaf3fc", "riadok_zmazat": "#fbeceb", "riadok_aktivny": "#f3f3f3",
+    "lista": "#e6e6e6", "obrazok": "#eeeeee",
+    "modra": "#0078d7", "modra_hover": "#1a86d9", "modra_stlacena": "#005a9e", "modra_vypnuta": "#cce4f7",
+    "modry_text": "#0078d7", "zelena": "#107c10",
+    "cervena": "#c42b1c", "cervena_hover": "#d4483a", "cervena_stlacena": "#a52315",
+    "cervena_vypnuta": "#f3d1cd", "cerveny_text": "#c42b1c",
+}
+TMAVA = {
+    "pozadie": "#202020", "text": "#f3f3f3", "sivy": "#a6a6a6", "napoveda": "#7a7a7a",
+    "okraj": "#3a3a3a", "pole_okraj": "#5a5a5a",
+    "tlacidlo": "#333333", "tlacidlo_hover": "#3d3d3d", "tlacidlo_stlacene": "#2a2a2a",
+    "tlacidlo_vypnute": "#2a2a2a", "text_vypnute": "#6b6b6b",
+    "riadok_vybrany": "#1b3550", "riadok_zmazat": "#4a2222", "riadok_aktivny": "#2c2c2c",
+    "lista": "#333333", "obrazok": "#333333",
+    "modra": "#0078d7", "modra_hover": "#1a86d9", "modra_stlacena": "#005a9e", "modra_vypnuta": "#1d3a52",
+    "modry_text": "#4cc2ff", "zelena": "#6ccb5f",
+    "cervena": "#c42b1c", "cervena_hover": "#d4483a", "cervena_stlacena": "#a52315",
+    "cervena_vypnuta": "#4a2222", "cerveny_text": "#ff99a4",
+}
+F = dict(SVETLA)
+PISMO = "Segoe UI"
+
+# Pomenované písma: keď zmeníme ich veľkosť, zmení sa naraz v celom okne.
+VELKOSTI = {"maly": 11, "normal": 12, "pole": 13, "tlacidlo": 13, "nadpis": 20,
+            "zalozka": 12, "zalozka_hrube": 12, "hrube": 12}
+
+
+def vytvor_pisma(okno):
+    pisma = {}
+    for meno, velkost_p in VELKOSTI.items():
+        hrube = meno in ("tlacidlo", "nadpis", "zalozka_hrube", "hrube")
+        pisma[meno] = tkfont.Font(okno, name=f"p_{meno}", family=PISMO, size=velkost_p,
+                                  weight="bold" if hrube else "normal")
+    return pisma
+
+
+def nastav_styl(okno, zvacsenie=1.0):
+    s = ttk.Style(okno)
+    s.theme_use("clam")       # jednoduchá téma, ktorú vieme celú prefarbiť
+    s.configure(".", background=F["pozadie"], foreground=F["text"], font="p_normal",
+                bordercolor=F["okraj"], lightcolor=F["pozadie"], darkcolor=F["pozadie"], focuscolor=F["modra"],
+                fieldbackground=F["pozadie"], insertcolor=F["text"], selectbackground=F["modra"],
+                selectforeground="white", troughcolor=F["lista"])
+    s.configure("TFrame", background=F["pozadie"])
+    s.configure("TLabel", background=F["pozadie"], foreground=F["text"], font="p_normal")
+    s.configure("Nadpis.TLabel", font="p_nadpis")
+    s.configure("Hrube.TLabel", font="p_hrube")
+    s.configure("Maly.TLabel", foreground=F["sivy"], font="p_maly")
+    s.configure("Odkaz.TLabel", foreground=F["modry_text"], font="p_maly")
+
+    s.configure("TButton", background=F["tlacidlo"], foreground=F["text"], borderwidth=1,
+                bordercolor=F["tlacidlo"], padding=(14, 7), relief="flat", font="p_maly")
+    s.map("TButton", background=[("disabled", F["tlacidlo_vypnute"]), ("pressed", F["tlacidlo_stlacene"]),
+                                 ("active", F["tlacidlo_hover"])],
+          foreground=[("disabled", F["text_vypnute"])],
+          bordercolor=[("active", F["tlacidlo_hover"])])
+
+    for meno, k in (("Hlavne", "modra"), ("Zmazat", "cervena")):
+        s.configure(f"{meno}.TButton", background=F[k], foreground="white", bordercolor=F[k],
+                    font="p_tlacidlo", padding=(20, 12))
+        s.map(f"{meno}.TButton",
+              background=[("disabled", F[k + "_vypnuta"]), ("pressed", F[k + "_stlacena"]), ("active", F[k + "_hover"])],
+              foreground=[("disabled", "white" if F["pozadie"] == SVETLA["pozadie"] else F["text_vypnute"])],
+              bordercolor=[("active", F[k + "_hover"]), ("disabled", F[k + "_vypnuta"])])
+
+    for widget in ("TCombobox", "TSpinbox", "TEntry"):
+        s.configure(widget, fieldbackground=F["pozadie"], background=F["tlacidlo"], foreground=F["text"],
+                    arrowcolor=F["text"], padding=(8, 5), bordercolor=F["pole_okraj"],
+                    lightcolor=F["pozadie"], darkcolor=F["pozadie"], insertcolor=F["text"])
+        s.map(widget, fieldbackground=[("readonly", F["pozadie"])], selectbackground=[("readonly", F["pozadie"])],
+              selectforeground=[("readonly", F["text"])], foreground=[("readonly", F["text"])],
+              bordercolor=[("focus", F["modra"])], lightcolor=[("focus", F["modra"])],
+              background=[("active", F["tlacidlo_hover"])])
+    s.configure("Hladat.TCombobox", padding=(10, 7))
+
+    s.configure("TCheckbutton", background=F["pozadie"], foreground=F["text"], font="p_maly",
+                indicatorbackground=F["pozadie"], indicatorforeground=F["text"], upperbordercolor=F["pole_okraj"],
+                lowerbordercolor=F["pole_okraj"])
+    s.map("TCheckbutton", background=[("active", F["pozadie"])],
+          indicatorbackground=[("selected", F["modra"]), ("active", F["tlacidlo_hover"])],
+          indicatorforeground=[("selected", "white")])
+
+    s.configure("Treeview", background=F["pozadie"], fieldbackground=F["pozadie"], foreground=F["text"],
+                rowheight=int(48 * zvacsenie), font="p_normal", borderwidth=0)
+    s.map("Treeview", background=[("selected", F["riadok_vybrany"])], foreground=[("selected", F["text"])])
+
+    s.configure("Horizontal.TProgressbar", troughcolor=F["pozadie"], background=F["modra"],
+                bordercolor=F["pozadie"], lightcolor=F["modra"], darkcolor=F["modra"], thickness=6)
+    s.configure("Horizontal.TScale", background=F["modra"], troughcolor=F["lista"], bordercolor=F["pozadie"],
+                lightcolor=F["modra"], darkcolor=F["modra"], sliderlength=16)
+    s.configure("Vertical.TScrollbar", background=F["tlacidlo"], troughcolor=F["pozadie"],
+                bordercolor=F["pozadie"], arrowcolor=F["sivy"], relief="flat")
+    s.map("Vertical.TScrollbar", background=[("active", F["tlacidlo_hover"])])
+
+
+def tmavy_titulok(okno, zapnut):
+    """Na Windows prefarbí aj horný pruh okna (titulok)."""
+    if os.name != "nt":
+        return
+    try:
+        okno.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(okno.winfo_id())
+        hodnota = ctypes.c_int(1 if zapnut else 0)
+        for atribut in (20, 19):            # 20 = Windows 10 20H1+, 19 = staršie verzie
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, atribut, ctypes.byref(hodnota), 4) == 0:
+                break
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Hlavné okno
+# ---------------------------------------------------------------------------
+class Aplikacia(tk.Tk):
+    INY = "Iný priečinok…"
+
+    def __init__(self):
+        super().__init__()
+        self.title(NAZOV)
+        self.geometry("980x740")
+        self.minsize(820, 620)
+        self.nastav_ikonu()
+        self.report_callback_exception = self.neocakavana_chyba
+
+        self.nastavenia = nacitaj_nastavenia()
+        self.volby = {**PREDVOLBY, **self.nastavenia.get("rozsirene", {})}
+        self.tmavy = bool(self.nastavenia.get("tmavy"))
+        F.update(TMAVA if self.tmavy else SVETLA)
+        self.configure(bg=F["pozadie"])
+        self.pisma = vytvor_pisma(self)
+        self.zvacsenie = float(self.nastavenia.get("zvacsenie", 1.0))
+        nastav_styl(self, self.zvacsenie)
+
+        self.posta = queue.Queue()
+        self.vysledky = []                 # riadky v zozname
+        self.vybrane = set()               # indexy zaškrtnutých riadkov
+        self.aktivny = None                # riadok, na ktorom stojí "kurzor" (šípky)
+        self.hlada = False                 # beží vyhľadávanie / načítanie odkazu
+        self.kolo = 0                      # číslo hľadania (aby staré obrázky neprepísali nové)
+        self.obrazky = {}                  # PhotoImage musíme držať, inak ich Python zmaže
+        self.prazdny_obrazok = tk.PhotoImage(width=OBRAZOK[0], height=OBRAZOK[1])
+        self.kluce = []
+        self.uz_mame = (set(), set())
+        self.tk_prvky = []                 # obyčajné tk prvky, ktoré treba prefarbiť pri zmene režimu
+        self.rozsirene_okno = None
+
+        # prehrávač
+        self.hra = None                    # index riadku, ktorý hrá
+        self.prehravac = None              # {"dlzka", "zaciatok", "pauza", "priecinok"}
+        self.tahame = False                # používateľ práve ťahá posuvník
+
+        # sťahovanie vo fronte
+        self.fronta = queue.Queue()
+        self.zrus = threading.Event()
+        self.v_procese = 0                 # koľko úloh ešte nie je hotových
+        self.vysledok_fronty = {"subory": 0, "chyby": []}
+        threading.Thread(target=stahovac, args=(self.fronta, self.posta, self.zrus), daemon=True).start()
+
+        self.rezim = tk.StringVar(value="pesnicky")
+        self.kluc = tk.StringVar()
+        ulozeny_format = self.nastavenia.get("format")
+        self.format = tk.StringVar(value=ulozeny_format if ulozeny_format in [f[0] for f in FORMATY]
+                                   else FORMATY[0][0])
+        self.format.trace_add("write", lambda *a: self.zmena_formatu())
+
+        self.postav_okno()
+        self.nastav_skratky()
+        self.nastav_pismo(self.zvacsenie)
+        self.prefarbi()
+        self.obnov_kluce()
+        self.pole.focus()
+        self.protocol("WM_DELETE_WINDOW", self.zavri)
+        self.after(100, self.skontroluj_postu)
+        self.after(250, self.tik_prehravaca)
+        log.info("Spustené %s %s (yt-dlp %s)", NAZOV, VERZIA, yt_dlp.version.__version__)
+
+    def nastav_ikonu(self):
+        zaklad = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        ikona = os.path.join(zaklad, "ikona.ico")
+        if os.name == "nt" and os.path.exists(ikona):
+            self.iconbitmap(ikona)
+
+    def neocakavana_chyba(self, typ, hodnota, sled):
+        """Chyba v programe: zapíše sa do záznamu a dedko dostane zrozumiteľnú správu."""
+        log.error("Neočakávaná chyba", exc_info=(typ, hodnota, sled))
+        messagebox.showerror(NAZOV, f"Niečo sa pokazilo:\n{hodnota}\n\nZáznam je uložený pre Šimona.")
+
+    def tk_prvok(self, widget, bg="pozadie", fg=None):
+        """Zaregistruje obyčajný tk prvok, aby sa prefarbil pri zmene režimu."""
+        self.tk_prvky.append((widget, bg, fg))
+        return widget
+
+    # =====================================================================
+    # Rozloženie okna
+    # =====================================================================
+    def postav_okno(self):
+        obsah = ttk.Frame(self, padding=(36, 26, 36, 22))
+        obsah.pack(fill="both", expand=True)
+
+        # ----- spodok (pridaný prvý, aby bol vždy viditeľný)
+        spodok = self.spodok = ttk.Frame(obsah)
+        spodok.pack(fill="x", side="bottom")
+
+        self.volby_ram = ttk.Frame(spodok)
+        self.volby_ram.pack(fill="x")
+        ttk.Label(self.volby_ram, text="Uložiť na", style="Maly.TLabel").pack(side="left")
+        self.menu_kluc = ttk.Combobox(self.volby_ram, textvariable=self.kluc, state="readonly",
+                                      font="p_maly", width=24)
+        self.menu_kluc.pack(side="left", padx=(8, 24))
+        self.menu_kluc.bind("<<ComboboxSelected>>", self.zmena_ciela)
+        self.format_napis = ttk.Label(self.volby_ram, text="Formát", style="Maly.TLabel")
+        self.format_napis.pack(side="left")
+        self.menu_format = ttk.Combobox(self.volby_ram, textvariable=self.format, state="readonly",
+                                        font="p_maly", width=12, values=[f[0] for f in FORMATY])
+        self.menu_format.pack(side="left", padx=(8, 0))
+        self.tl_odober = ttk.Label(self.volby_ram, text="⏏ Odobrať kľúč", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_odober.bind("<Button-1>", lambda e: self.odober())
+
+        self.tl_hlavne = ttk.Button(spodok, text="Stiahnuť", style="Hlavne.TButton",
+                                    command=self.hlavne_tlacidlo, takefocus=False)
+        self.tl_hlavne.pack(fill="x", pady=(16, 8))
+
+        riadok_lista = ttk.Frame(spodok)
+        riadok_lista.pack(fill="x")
+        self.lista = ttk.Progressbar(riadok_lista, maximum=100)
+        self.lista.pack(side="left", fill="x", expand=True)
+        self.tl_zrus = ttk.Label(riadok_lista, text="✕ Zrušiť", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_zrus.bind("<Button-1>", lambda e: self.zrus_stahovanie())
+
+        riadok_stav = ttk.Frame(spodok)
+        riadok_stav.pack(fill="x", pady=(6, 0))
+        self.stav = ttk.Label(riadok_stav, text="", style="Maly.TLabel")
+        self.stav.pack(side="left")
+        self.miesto = ttk.Label(riadok_stav, text="", style="Maly.TLabel")
+        self.miesto.pack(side="right")
+
+        # ----- prehrávač (zobrazí sa, keď hrá ukážka)
+        self.prehravac_ram = ttk.Frame(obsah)
+        self.tl_pauza = self.tk_prvok(tk.Label(self.prehravac_ram, text="❚❚", font="p_normal", cursor="hand2",
+                                               width=3), fg="modry_text")
+        self.tl_pauza.pack(side="left")
+        self.tl_pauza.bind("<Button-1>", lambda e: self.pauza())
+        self.prehrava_nazov = ttk.Label(self.prehravac_ram, text="", width=34)
+        self.prehrava_nazov.pack(side="left", padx=(4, 12))
+        self.posuvnik_cas = ttk.Scale(self.prehravac_ram, from_=0, to=100, orient="horizontal", takefocus=False)
+        self.posuvnik_cas.pack(side="left", fill="x", expand=True)
+        self.posuvnik_cas.bind("<ButtonPress-1>", lambda e: setattr(self, "tahame", True))
+        self.posuvnik_cas.bind("<ButtonRelease-1>", self.posun_ukazku)
+        self.cas_napis = ttk.Label(self.prehravac_ram, text="0:00 / 0:00", style="Maly.TLabel")
+        self.cas_napis.pack(side="left", padx=(12, 12))
+        zavriet = self.tk_prvok(tk.Label(self.prehravac_ram, text="✕", font="p_normal", cursor="hand2"), fg="sivy")
+        zavriet.pack(side="left")
+        zavriet.bind("<Button-1>", lambda e: self.zastav_ukazku())
+
+        # ----- hlavička: nadpis, záložky, tmavý režim, písmo
+        hore = ttk.Frame(obsah)
+        hore.pack(fill="x")
+        ttk.Label(hore, text=NAZOV, style="Nadpis.TLabel").pack(side="left")
+        self.tl_pismo = self.tk_prvok(tk.Label(hore, text="Aa", font="p_zalozka", cursor="hand2"), fg="sivy")
+        self.tl_pismo.pack(side="right", padx=(18, 0))
+        self.tl_pismo.bind("<Button-1>", lambda e: self.prepni_pismo())
+        self.tl_rezim = self.tk_prvok(tk.Label(hore, text="☾", font="p_zalozka", cursor="hand2"), fg="sivy")
+        self.tl_rezim.pack(side="right", padx=(26, 0))
+        self.tl_rezim.bind("<Button-1>", lambda e: self.prepni_tmavy())
+        self.zalozky = {}
+        for text, hodnota in (("Na kľúči", "kluc"), ("Albumy", "albumy"), ("Pesničky", "pesnicky")):
+            ram = ttk.Frame(hore)
+            ram.pack(side="right", padx=(18, 0))
+            napis = self.tk_prvok(tk.Label(ram, text=text, font="p_zalozka", cursor="hand2"))
+            napis.pack()
+            ciara = tk.Frame(ram, height=3)
+            ciara.pack(fill="x", pady=(2, 0))
+            napis.bind("<Button-1>", lambda e, h=hodnota: self.prepni_rezim(h))
+            self.zalozky[hodnota] = (napis, ciara)
+
+        # ----- vyhľadávanie (pri záložke Na kľúči sa namiesto neho ukáže súhrn)
+        self.riadok_hladania = ttk.Frame(obsah)
+        self.riadok_hladania.pack(fill="x", pady=(20, 14))
+        self.pole = ttk.Combobox(self.riadok_hladania, font="p_pole", style="Hladat.TCombobox",
+                                 postcommand=self.ukaz_historiu)
+        self.pole.pack(side="left", fill="x", expand=True)
+        self.pole.bind("<Return>", lambda e: self.hladaj())
+        self.pole.bind("<<ComboboxSelected>>", lambda e: (self.napoveda(), self.hladaj()))
+        self.pole.bind("<KeyRelease>", lambda e: self.napoveda())
+        self.pole.bind("<<Paste>>", lambda e: self.after(10, self.napoveda))
+        self.pole.bind("<Down>", self.zo_pola_do_zoznamu)
+        self.napoveda_text = self.tk_prvok(tk.Label(self.riadok_hladania, font="p_pole", cursor="xterm"),
+                                           fg="napoveda")
+        self.napoveda_text.bind("<Button-1>", lambda e: self.pole.focus())
+        self.tl_hladaj = ttk.Button(self.riadok_hladania, text="Hľadať", style="Hlavne.TButton",
+                                    command=self.hladaj, takefocus=False)
+        self.tl_hladaj.configure(padding=(24, 8))
+        self.tl_hladaj.pack(side="left", padx=(10, 0))
+
+        self.riadok_kluca = ttk.Frame(obsah)
+        self.suhrn_kluca = ttk.Label(self.riadok_kluca, text="", style="Maly.TLabel")
+        self.suhrn_kluca.pack(side="left")
+
+        # ----- zoznam
+        self.ram_zoznamu = ttk.Frame(obsah)
+        self.ram_zoznamu.pack(fill="both", expand=True, pady=(0, 14))
+        self.tabulka = ttk.Treeview(self.ram_zoznamu, columns=("hraj", "vyber", "nazov", "kanal", "info"),
+                                    show="tree", selectmode="none", height=4)
+        self.tabulka.column("#0", width=OBRAZOK[0] + 22, stretch=False, anchor="center")
+        for stlpec, sirka, natiahni, zarovnaj in (
+                ("hraj", 40, False, "center"), ("vyber", 36, False, "center"),
+                ("nazov", 380, True, "w"), ("kanal", 190, False, "w"), ("info", 110, False, "e")):
+            self.tabulka.column(stlpec, width=sirka, minwidth=sirka if not natiahni else 200,
+                                stretch=natiahni, anchor=zarovnaj)
+        posuvnik = ttk.Scrollbar(self.ram_zoznamu, orient="vertical", command=self.tabulka.yview)
+
+        def posun(zaciatok, koniec):            # posuvník len keď sa zoznam nezmestí
+            if float(zaciatok) <= 0 and float(koniec) >= 1:
+                posuvnik.pack_forget()
+            else:
+                posuvnik.pack(side="right", fill="y", before=self.tabulka)
+            posuvnik.set(zaciatok, koniec)
+        self.tabulka.configure(yscrollcommand=posun)
+        self.tabulka.pack(side="left", fill="both", expand=True)
+        self.tabulka.bind("<ButtonRelease-1>", self.klik_v_zozname)
+        self.tabulka.bind("<Button-3>", self.prave_tlacidlo)
+        self.tabulka.bind("<Motion>", self.kurzor_nad_zoznamom)
+
+        self.prazdny = ttk.Label(self.tabulka, text="", style="Maly.TLabel")
+
+        self.menu = tk.Menu(self, tearoff=False, font="p_maly", relief="flat", borderwidth=0)
+        self.menu.add_command(label="Otvoriť na YouTube", command=self.otvor_youtube)
+
+        self.prepni_rezim("pesnicky")
+
+    # =====================================================================
+    # Farby (svetlý / tmavý režim)
+    # =====================================================================
+    def prepni_tmavy(self):
+        self.tmavy = not self.tmavy
+        F.update(TMAVA if self.tmavy else SVETLA)
+        self.nastavenia["tmavy"] = self.tmavy
+        uloz_nastavenia(self.nastavenia)
+        nastav_styl(self, self.zvacsenie)
+        self.prefarbi()
+
+    def prefarbi(self):
+        """Prefarbí všetko, čo nefarbí ttk štýl (obyčajné tk prvky, roletky, riadky)."""
+        self.configure(bg=F["pozadie"])
+        for widget, bg, fg in self.tk_prvky:
+            widget.configure(bg=F[bg])
+            if fg:
+                widget.configure(fg=F[fg])
+        self.tl_rezim.configure(text="☀" if self.tmavy else "☾")
+        self.menu.configure(bg=F["pozadie"], fg=F["text"], activebackground=F["modra"], activeforeground="white")
+        for box in (self.pole, self.menu_kluc, self.menu_format):
+            roletka = box.tk.call("ttk::combobox::PopdownWindow", box)
+            box.tk.call(f"{roletka}.f.l", "configure", "-font", "p_normal", "-background", F["pozadie"],
+                        "-foreground", F["text"], "-selectbackground", F["modra"], "-selectforeground", "white")
+        self.prazdny_obrazok.put(F["obrazok"], to=(0, 0, OBRAZOK[0], OBRAZOK[1]))
+        self.prepni_rezim(self.rezim.get(), len(self.vysledky) > 0)
+        for i in range(len(self.vysledky)):
+            self.oznac_riadok(i)
+        if self.rozsirene_okno and self.rozsirene_okno.winfo_exists():
+            self.rozsirene_okno.prefarbi()
+        tmavy_titulok(self, self.tmavy)
+
+    # =====================================================================
+    # Klávesové skratky
+    # =====================================================================
+    def nastav_skratky(self):
+        b = self.bind
+        b("<Control-f>", lambda e: (self.pole.focus(), self.pole.select_range(0, "end"), "break")[-1])
+        b("<Control-d>", lambda e: self.prepni_tmavy())
+        b("<Control-plus>", lambda e: self.nastav_zvacsenie(+0.125))
+        b("<Control-equal>", lambda e: self.nastav_zvacsenie(+0.125))
+        b("<Control-KP_Add>", lambda e: self.nastav_zvacsenie(+0.125))
+        b("<Control-minus>", lambda e: self.nastav_zvacsenie(-0.125))
+        b("<Control-KP_Subtract>", lambda e: self.nastav_zvacsenie(-0.125))
+        b("<Control-Key-1>", lambda e: self.prepni_rezim("pesnicky"))
+        b("<Control-Key-2>", lambda e: self.prepni_rezim("albumy"))
+        b("<Control-Key-3>", lambda e: self.prepni_rezim("kluc"))
+        b("<Control-Return>", lambda e: self.hlavne_tlacidlo())
+        b("<Control-a>", self.vyber_vsetko)
+        b("<F1>", lambda e: self.ukaz_skratky())
+        b("<Control-Shift-R>", lambda e: self.otvor_rozsirene())
+        b("<Control-Shift-r>", lambda e: self.otvor_rozsirene())
+        b("<Escape>", self.escape)
+        # tieto platia, len keď sa nepíše do poľa
+        b("<Up>", lambda e: self.v_zozname(e, lambda: self.posun_aktivny(-1)))
+        b("<Down>", lambda e: self.v_zozname(e, lambda: self.posun_aktivny(+1)))
+        b("<space>", lambda e: self.v_zozname(e, self.medzernik))
+        b("<Return>", lambda e: self.v_zozname(e, lambda: self.prepni(self.aktivny)))
+        b("<Left>", lambda e: self.v_zozname(e, lambda: self.skoc_v_ukazke(-10)))
+        b("<Right>", lambda e: self.v_zozname(e, lambda: self.skoc_v_ukazke(+10)))
+
+    def pise_do_pola(self):
+        return self.focus_get() in (self.pole,) or isinstance(self.focus_get(), (tk.Entry, ttk.Entry, ttk.Spinbox))
+
+    def v_zozname(self, _udalost, akcia):
+        if self.pise_do_pola():
+            return
+        akcia()
+        return "break"
+
+    def zo_pola_do_zoznamu(self, _udalost):
+        """Šípka dole v poli: ak sú výsledky, skočí do zoznamu (inak ukáže históriu)."""
+        if self.vysledky:
+            self.tabulka.focus_set()
+            self.posun_aktivny(0 if self.aktivny is None else 1)
+            return "break"
+
+    def posun_aktivny(self, smer):
+        if not self.vysledky:
+            return
+        stary = self.aktivny
+        if stary is None:
+            self.aktivny = 0
+        else:
+            self.aktivny = max(0, min(len(self.vysledky) - 1, stary + smer))
+        if stary is not None and stary != self.aktivny:
+            self.oznac_riadok(stary)
+        self.oznac_riadok(self.aktivny)
+        self.tabulka.see(str(self.aktivny))
+        self.tabulka.focus_set()
+
+    def medzernik(self):
+        i = self.aktivny if self.aktivny is not None else self.hra
+        if i is None:
+            return
+        if self.hra == i:
+            self.pauza() if self.prehravac else self.zastav_ukazku()
+        else:
+            self.vypocuj(i)
+
+    def skoc_v_ukazke(self, sekundy):
+        p = self.prehravac
+        if not p:
+            return
+        p["zaciatok"] = max(0, min(p["dlzka"] - 1, self.aktualna_pozicia() + sekundy))
+        if not p["pauza"]:
+            pygame.mixer.music.play(start=p["zaciatok"])
+        self.posuvnik_cas.set(p["zaciatok"])
+
+    def vyber_vsetko(self, _udalost):
+        if self.pise_do_pola():
+            return
+        vsetky = len(self.vybrane) < len(self.vysledky)
+        for i in range(len(self.vysledky)):
+            if (i in self.vybrane) != vsetky:
+                self.prepni(str(i))
+        return "break"
+
+    def escape(self, _udalost):
+        if self.hra is not None:
+            self.zastav_ukazku()
+        elif self.vybrane:
+            for i in list(self.vybrane):
+                self.prepni(str(i))
+
+    def ukaz_skratky(self):
+        dlzka = max(len(k) for k, _ in SKRATKY)
+        messagebox.showinfo(f"{NAZOV} – klávesové skratky",
+                            "\n".join(f"{k.ljust(dlzka)}    {popis}" for k, popis in SKRATKY))
+
+    # =====================================================================
+    # Záložky, písmo, nápoveda, história
+    # =====================================================================
+    def prepni_rezim(self, hodnota, ponechat=False):
+        predosly = self.rezim.get()
+        self.rezim.set(hodnota)
+        for h, (napis, ciara) in self.zalozky.items():
+            aktivna = h == hodnota
+            napis.configure(fg=F["text"] if aktivna else F["sivy"], font="p_zalozka_hrube" if aktivna else "p_zalozka")
+            ciara.configure(bg=F["modra"] if aktivna else F["pozadie"])
+        if ponechat:                         # len prefarbenie, nič iné nemeníme
+            return
+
+        if hodnota == "kluc":
+            self.riadok_hladania.pack_forget()
+            self.riadok_kluca.pack(fill="x", pady=(20, 14), before=self.ram_zoznamu)
+            self.tabulka.column("#0", width=0, minwidth=0)
+            self.tabulka.column("kanal", width=260)
+            self.format_napis.pack_forget()
+            self.menu_format.pack_forget()
+            self.zastav_ukazku()
+            self.nacitaj_kluc()
+        else:
+            self.riadok_kluca.pack_forget()
+            self.riadok_hladania.pack(fill="x", pady=(20, 14), before=self.ram_zoznamu)
+            self.tabulka.column("#0", width=OBRAZOK[0] + 22, minwidth=OBRAZOK[0] + 22)
+            self.tabulka.column("kanal", width=190)
+            if not self.format_napis.winfo_ismapped():
+                self.format_napis.pack(side="left", after=self.menu_kluc)
+                self.menu_format.pack(side="left", padx=(8, 0), after=self.format_napis)
+            if predosly != hodnota:
+                self.vysledky = []          # pri zmene záložky začíname s prázdnym zoznamom
+                self.ukaz_vysledky()
+            self.ukaz_prazdny()
+            self.napoveda()
+        self.aktualizuj_tlacidla()
+
+    def prepni_pismo(self):
+        self.nastav_zvacsenie(None)
+
+    def nastav_zvacsenie(self, zmena):
+        if zmena is None:                    # tlačidlo Aa: normálne <-> veľké
+            self.zvacsenie = 1.0 if self.zvacsenie > 1 else 1.25
+        else:
+            self.zvacsenie = max(0.875, min(1.75, self.zvacsenie + zmena))
+        self.nastavenia["zvacsenie"] = self.zvacsenie
+        uloz_nastavenia(self.nastavenia)
+        self.nastav_pismo(self.zvacsenie)
+
+    def nastav_pismo(self, zvacsenie):
+        for meno, zakladna in VELKOSTI.items():
+            self.pisma[meno].configure(size=round(zakladna * zvacsenie))
+        ttk.Style(self).configure("Treeview", rowheight=int(48 * zvacsenie))
+
+    def napoveda(self):
+        """Sivá nápoveda v prázdnom poli."""
+        if self.pole.get():
+            self.napoveda_text.place_forget()
+        else:
+            text = "Napíš album a interpreta" if self.rezim.get() == "albumy" else "Napíš pesničku alebo speváka"
+            self.napoveda_text.configure(text=text)
+            self.napoveda_text.place(in_=self.pole, x=12, rely=0.5, anchor="w")
+
+    def ukaz_historiu(self):
+        self.pole.configure(values=self.nastavenia.get("historia", []))
+
+    def pridaj_do_historie(self, text):
+        historia = [h for h in self.nastavenia.get("historia", []) if h.lower() != text.lower()]
+        self.nastavenia["historia"] = [text] + historia[:14]
+        uloz_nastavenia(self.nastavenia)
+
+    def zmena_formatu(self):
+        self.nastavenia["format"] = self.format.get()
+        uloz_nastavenia(self.nastavenia)
+        self.ukaz_miesto()
+
+    # =====================================================================
+    # Zoznam
+    # =====================================================================
+    def ukaz_vysledky(self):
+        self.zastav_ukazku()
+        self.kolo += 1
+        self.obrazky.clear()
+        self.tabulka.delete(*self.tabulka.get_children())
+        self.vybrane.clear()
+        self.aktivny = None
+        je_kluc = self.rezim.get() == "kluc"
+        for i, v in enumerate(self.vysledky):
+            self.tabulka.insert("", "end", iid=str(i), text="",
+                                image="" if je_kluc else self.prazdny_obrazok,
+                                values=("▶", "☐", v["nazov"], v["kanal"], v["info"]))
+            self.oznac_riadok(i)
+        if not je_kluc:
+            self.oznac_uz_mame()
+            threading.Thread(target=nacitaj_obrazky, args=(list(self.vysledky), self.kolo, self.posta),
+                             daemon=True).start()
+        self.ukaz_prazdny()
+        self.aktualizuj_tlacidla()
+
+    def ukaz_prazdny(self, text=None):
+        if text is None:
+            if self.vysledky:
+                self.prazdny.place_forget()
+                return
+            if self.rezim.get() == "kluc":
+                text = "Na kľúči zatiaľ nie je žiadna hudba." if self.ciel() else "Zastrč USB kľúč."
+            else:
+                text = "▶ vypočuť     ☐ vybrať"
+        self.prazdny.configure(text=text)
+        self.prazdny.place(relx=0.5, rely=0.45, anchor="center")
+
+    def oznac_uz_mame(self):
+        """Pri pesničkách/albumoch, ktoré už sú na kľúči, napíše „už máš“."""
+        pesnicky, albumy = self.uz_mame
+        for i, v in enumerate(self.vysledky):
+            meno = ciste_meno(v["nazov"], self.volby["diakritika"]).lower()
+            uz = meno in albumy if v.get("album") else meno in pesnicky
+            v["uz"] = uz
+            if self.tabulka.exists(str(i)):
+                self.tabulka.set(str(i), "info", "✓ už máš" if uz else v["info"])
+                self.oznac_riadok(i)
+
+    def klik_v_zozname(self, udalost):
+        if self.tabulka.identify_region(udalost.x, udalost.y) not in ("cell", "tree"):
+            return
+        riadok = self.tabulka.identify_row(udalost.y)
+        if not riadok:
+            return
+        self.tabulka.focus_set()
+        stary, self.aktivny = self.aktivny, int(riadok)
+        if stary is not None and stary != self.aktivny and stary < len(self.vysledky):
+            self.oznac_riadok(stary)
+        if self.tabulka.identify_column(udalost.x) == "#1":     # stĺpec ▶
+            if self.hra == int(riadok):
+                self.zastav_ukazku()
+            else:
+                self.vypocuj(int(riadok))
+            self.oznac_riadok(int(riadok))
+        else:
+            self.prepni(riadok)
+
+    def kurzor_nad_zoznamom(self, udalost):
+        riadok = self.tabulka.identify_row(udalost.y)
+        self.tabulka.configure(cursor="hand2" if riadok else "")
+
+    def prave_tlacidlo(self, udalost):
+        riadok = self.tabulka.identify_row(udalost.y)
+        if riadok and self.rezim.get() != "kluc":
+            self.menu_riadok = int(riadok)
+            self.menu.tk_popup(udalost.x_root, udalost.y_root)
+
+    def oznac_riadok(self, i):
+        """
+        Farba riadku podľa stavu. Každá kombinácia farieb má vlastný tag –
+        tak nezáleží na tom, ktorý tag má v Treeview prednosť.
+        """
+        if i is None or not self.tabulka.exists(str(i)):
+            return
+        kluc = self.rezim.get() == "kluc"
+        pismo, pozadie = F["text"], F["pozadie"]
+        if i == self.aktivny:
+            pozadie = F["riadok_aktivny"]
+        if i in self.vybrane:
+            pismo = F["cerveny_text"] if kluc else F["modry_text"]
+            pozadie = F["riadok_zmazat"] if kluc else F["riadok_vybrany"]
+        elif i < len(self.vysledky) and self.vysledky[i].get("uz"):
+            pismo = F["sivy"]
+        if self.hra == i:
+            pismo = F["zelena"]
+        tag = f"f{pismo[1:]}{pozadie[1:]}"
+        self.tabulka.tag_configure(tag, foreground=pismo, background=pozadie)
+        self.tabulka.item(str(i), tags=(tag,))
+
+    def prepni(self, riadok):
+        """Klik na riadok (alebo Enter) ho zaškrtne alebo odškrtne."""
+        if riadok is None or riadok == "":
+            return
+        i = int(riadok)
+        if i >= len(self.vysledky):
+            return
+        if i in self.vybrane:
+            self.vybrane.remove(i)
+            self.tabulka.set(str(i), "vyber", "☐")
+        else:
+            self.vybrane.add(i)
+            self.tabulka.set(str(i), "vyber", "☑")
+        self.oznac_riadok(i)
+        self.aktualizuj_tlacidla()
+
+    def aktualizuj_tlacidla(self):
+        n = len(self.vybrane)
+        if self.rezim.get() == "kluc":
+            self.tl_hlavne.configure(style="Zmazat.TButton",
+                                     text=f"Zmazať z kľúča  ({n})" if n else "Zmazať z kľúča")
+        else:
+            slovo = "Pridať do fronty" if self.v_procese else "Stiahnuť"
+            self.tl_hlavne.configure(style="Hlavne.TButton", text=f"{slovo}  ({n})" if n else slovo)
+        self.tl_hlavne.state(["!disabled"] if n else ["disabled"])
+        self.tl_hladaj.state(["disabled"] if self.hlada else ["!disabled"])
+
+    # =====================================================================
+    # Vyhľadávanie
+    # =====================================================================
+    def hladaj(self):
+        text = self.pole.get().strip()
+        if not text or self.hlada:
+            return
+        odkaz = text if text.startswith("http") else "https://" + text
+        if text.startswith("http") or je_youtube(odkaz):       # vložený odkaz, aj bez https://
+            if not je_youtube(odkaz):
+                messagebox.showwarning(NAZOV, "Toto nie je odkaz z YouTube.\n"
+                                              "Z bezpečnostných dôvodov beriem len youtube.com.")
+                return
+            self.zacni_hladat("Načítavam odkaz…")
+            threading.Thread(target=nacitaj_odkaz, args=(odkaz, self.posta), daemon=True).start()
+            return
+        self.zacni_hladat(f"Hľadám „{text}“…")
+        threading.Thread(target=vyhladaj, args=(text, self.rezim.get() == "albumy", int(self.volby["pocet"]),
+                                                self.posta), daemon=True).start()
+
+    def zacni_hladat(self, text):
+        self.hlada = True
+        self.vysledky = []
+        self.ukaz_vysledky()
+        self.ukaz_prazdny(text)
+        self.aktualizuj_tlacidla()
+
+    # =====================================================================
+    # Prehrávač ukážky (pygame)
+    # =====================================================================
+    def vypocuj(self, i):
+        if pygame is None:
+            messagebox.showinfo(NAZOV, "Prehrávač nie je nainštalovaný. Spusti  1 - Instaluj.bat")
+            return
+        self.zastav_ukazku()
+        self.hra = i
+        self.tabulka.set(str(i), "hraj", "…")
+        self.oznac_riadok(i)
+        v = self.vysledky[i]
+        je_subor = "cesta" in v
+        threading.Thread(target=priprav_ukazku, args=(v["cesta"] if je_subor else v["odkaz"], je_subor,
+                                                       self.posta), daemon=True).start()
+
+    def spusti_ukazku(self, ogg, nazov, dlzka, priecinok):
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(44100)
+            pygame.mixer.music.load(ogg)
+            pygame.mixer.music.play()
+        except Exception as chyba:
+            log.exception("Prehrávanie zlyhalo")
+            shutil.rmtree(priecinok, ignore_errors=True)
+            self.zastav_ukazku()
+            messagebox.showerror(NAZOV, f"Zvuk sa nedá prehrať:\n{chyba}")
+            return
+        self.prehravac = {"dlzka": dlzka, "zaciatok": 0.0, "pauza": False, "priecinok": priecinok}
+        self.tabulka.set(str(self.hra), "hraj", "■")
+        self.prehrava_nazov.configure(text=nazov)
+        self.posuvnik_cas.configure(to=max(dlzka, 1))
+        self.posuvnik_cas.set(0)
+        self.tl_pauza.configure(text="❚❚")
+        if not self.prehravac_ram.winfo_ismapped():
+            self.prehravac_ram.pack(fill="x", side="bottom", pady=(0, 14), after=self.spodok)
+
+    def aktualna_pozicia(self):
+        p = self.prehravac
+        if not p:
+            return 0
+        if p["pauza"]:
+            return p["zaciatok"]
+        return p["zaciatok"] + max(pygame.mixer.music.get_pos(), 0) / 1000
+
+    def tik_prehravaca(self):
+        """Každú štvrťsekundu posunie posuvník a čas."""
+        p = self.prehravac
+        if p:
+            pozicia = min(self.aktualna_pozicia(), p["dlzka"])
+            if not self.tahame:
+                self.posuvnik_cas.set(pozicia)
+            self.cas_napis.configure(text=f"{cas(pozicia) or '0:00'} / {cas(p['dlzka'])}")
+            if not p["pauza"] and not pygame.mixer.music.get_busy():
+                self.zastav_ukazku()                 # dohralo
+        self.after(250, self.tik_prehravaca)
+
+    def pauza(self):
+        p = self.prehravac
+        if not p:
+            return
+        if p["pauza"]:
+            pygame.mixer.music.play(start=p["zaciatok"])
+            p["pauza"] = False
+            self.tl_pauza.configure(text="❚❚")
+        else:
+            p["zaciatok"] = self.aktualna_pozicia()
+            pygame.mixer.music.stop()
+            p["pauza"] = True
+            self.tl_pauza.configure(text="▶")
+
+    def posun_ukazku(self, _udalost=None):
+        """Pustí ukážku od miesta, kam dedko posunul posuvník."""
+        self.tahame = False
+        p = self.prehravac
+        if not p:
+            return
+        p["zaciatok"] = float(self.posuvnik_cas.get())
+        if not p["pauza"]:
+            pygame.mixer.music.play(start=p["zaciatok"])
+
+    def zastav_ukazku(self):
+        if self.prehravac:
+            try:
+                pygame.mixer.music.stop()
+                pygame.mixer.music.unload()          # uvoľní súbor, aby sa dal zmazať
+            except Exception:
+                pass
+            shutil.rmtree(self.prehravac["priecinok"], ignore_errors=True)
+            self.prehravac = None
+        self.prehravac_ram.pack_forget()
+        if self.hra is not None and self.tabulka.exists(str(self.hra)):
+            stary = self.hra
+            self.hra = None
+            self.tabulka.set(str(stary), "hraj", "▶")
+            self.oznac_riadok(stary)
+        self.hra = None
+
+    def otvor_youtube(self):
+        i = getattr(self, "menu_riadok", None)
+        if i is not None and i < len(self.vysledky) and "odkaz" in self.vysledky[i]:
+            webbrowser.open(self.vysledky[i]["odkaz"])
+
+    # =====================================================================
+    # Kľúč: výber, miesto, obsah (kľúč sa hľadá sám každé 2 sekundy)
+    # =====================================================================
+    def obnov_kluce(self):
+        stary_ciel = self.ciel()
+        try:
+            self.kluce = najdi_usb_kluce()
+        except Exception:
+            log.exception("Hľadanie USB kľúčov zlyhalo")
+            self.kluce = []
+        hodnoty = [f"{nazov}  ({koren[:2]})" for koren, nazov in self.kluce]
+        vlastny = getattr(self, "vlastny_priecinok", None)
+        if vlastny:
+            hodnoty.append(vlastny)
+        self.menu_kluc.configure(values=hodnoty + [self.INY])
+        if self.kluc.get() not in hodnoty:
+            self.kluc.set(hodnoty[0] if hodnoty else "Zastrč USB kľúč")
+        if self.vybrany_usb():
+            self.tl_odober.pack(side="right")
+        else:
+            self.tl_odober.pack_forget()
+        if self.ciel() != stary_ciel:
+            self.zmena_ciela()
+        else:
+            self.ukaz_miesto()
+        self.after(2000, self.obnov_kluce)
+
+    def vybrany_usb(self):
+        for koren, nazov in self.kluce:
+            if self.kluc.get() == f"{nazov}  ({koren[:2]})":
+                return koren, nazov
+        return None
+
+    def ciel(self):
+        usb = self.vybrany_usb()
+        if usb:
+            return os.path.join(usb[0], self.volby["priecinok"] or "Hudba")
+        vyber = self.kluc.get()
+        return vyber if vyber and os.path.isdir(vyber) else None
+
+    def zmena_ciela(self, _udalost=None):
+        if self.kluc.get() == self.INY:
+            cesta = filedialog.askdirectory(title="Kam uložiť hudbu?")
+            if cesta:
+                self.vlastny_priecinok = os.path.normpath(cesta)
+                self.kluc.set(self.vlastny_priecinok)
+            else:
+                self.kluc.set("")
+        self.menu_kluc.selection_clear()
+        self.uz_mame = co_uz_mame(self.ciel())
+        if self.rezim.get() == "kluc":
+            self.nacitaj_kluc()
+        else:
+            self.oznac_uz_mame()
+        self.ukaz_miesto()
+
+    def volne_miesto(self):
+        ciel = self.ciel()
+        if not ciel:
+            return None
+        try:
+            return shutil.disk_usage(os.path.splitdrive(ciel)[0] + os.sep if self.vybrany_usb() else ciel).free
+        except Exception:
+            return None
+
+    def ukaz_miesto(self):
+        """Voľné miesto na kľúči a odhad, koľko pesničiek sa ešte zmestí."""
+        volne = self.volne_miesto()
+        if volne is None:
+            self.miesto.configure(text="")
+            return
+        index = [f[0] for f in FORMATY].index(self.format.get())
+        pesniciek = int(volne / (FORMATY[index][4] * 3.8 * 1024 * 1024))   # priemerná pesnička ~3,8 min
+        self.miesto.configure(text=f"Voľné {velkost(volne)}  ·  ešte asi {pesniciek} pesničiek")
+
+    def nacitaj_kluc(self):
+        """Obsah záložky Na kľúči."""
+        ciel = self.ciel()
+        self.vysledky = subory_na_kluci(ciel)
+        spolu = sum(os.path.getsize(v["cesta"]) for v in self.vysledky)
+        if ciel:
+            self.suhrn_kluca.configure(text=f"{len(self.vysledky)} pesničiek  ·  {velkost(spolu)}  ·  {ciel}")
+        else:
+            self.suhrn_kluca.configure(text="")
+        self.ukaz_vysledky()
+
+    def odober(self):
+        usb = self.vybrany_usb()
+        if not usb:
+            return
+        if self.v_procese:
+            messagebox.showwarning(NAZOV, "Počkaj, kým sa sťahovanie dokončí, alebo ho zruš.")
+            return
+        self.zastav_ukazku()
+        try:
+            odober_kluc(usb[0][0])
+            self.stav.configure(text=f"✓ Kľúč {usb[0][:2]} môžeš vytiahnuť.", foreground=F["zelena"])
+        except Exception:
+            log.exception("Odobratie kľúča zlyhalo")
+            self.stav.configure(text="Kľúč sa nedal odobrať. Zavri priečinky, ktoré sú na ňom otvorené.",
+                                foreground=F["cerveny_text"])
+
+    # =====================================================================
+    # Hlavné tlačidlo: Stiahnuť / Pridať do fronty / Zmazať z kľúča
+    # =====================================================================
+    def hlavne_tlacidlo(self):
+        if not self.vybrane:
+            return
+        if self.rezim.get() == "kluc":
+            self.zmaz_vybrane()
+        else:
+            self.pridaj_do_fronty()
+
+    def pridaj_do_fronty(self):
+        ciel = self.ciel()
+        if not ciel:
+            messagebox.showwarning(NAZOV, "Zastrč USB kľúč alebo vyber priečinok.")
+            return
+        polozky = [self.vysledky[i] for i in sorted(self.vybrane)]
+        if any(p["album"] for p in polozky):
+            if not messagebox.askyesno(NAZOV, "Albumy môžu mať veľa skladieb a sťahovanie potrvá dlhšie.\n"
+                                              "Pokračovať?"):
+                return
+        index_formatu = [f[0] for f in FORMATY].index(self.format.get())
+        if not self.v_procese:
+            self.vysledok_fronty = {"subory": 0, "chyby": []}
+        for p in polozky:
+            self.fronta.put({"polozka": p, "ciel": ciel, "format": index_formatu, "volby": dict(self.volby)})
+            self.v_procese += 1
+        for i in list(self.vybrane):
+            self.prepni(str(i))                       # odškrtneme – dedko môže vyberať ďalšie
+        self.tl_zrus.pack(side="left", padx=(12, 0))
+        self.ukaz_frontu()
+        self.aktualizuj_tlacidla()
+
+    def ukaz_frontu(self, nazov=None):
+        if nazov:
+            self.aktualne_stahovanie = nazov
+        zvysok = self.v_procese - 1
+        text = f"Sťahujem  ·  {getattr(self, 'aktualne_stahovanie', '')}"
+        if zvysok > 0:
+            text += f"  ·  vo fronte ešte {zvysok}"
+        self.stav.configure(text=text, foreground=F["sivy"])
+
+    def zrus_stahovanie(self):
+        if not self.v_procese:
+            return
+        while True:                                # vyprázdnime frontu…
+            try:
+                self.fronta.get_nowait()
+                self.v_procese -= 1
+            except queue.Empty:
+                break
+        self.zrus.set()                            # …a zastavíme to, čo sa práve sťahuje
+        self.stav.configure(text="Ruším…", foreground=F["sivy"])
+
+    def uloha_skoncila(self):
+        self.v_procese -= 1
+        if self.v_procese <= 0:
+            self.v_procese = 0
+            self.zrus.clear()
+            self.tl_zrus.pack_forget()
+            self.lista["value"] = 0
+            v = self.vysledok_fronty
+            if v["chyby"]:
+                self.stav.configure(text=f"Uložené: {v['subory']}. Nepodarilo sa: {len(v['chyby'])}.",
+                                    foreground=F["cerveny_text"])
+                messagebox.showwarning(NAZOV, "Toto sa nepodarilo stiahnuť:\n\n" + "\n".join(v["chyby"][:10]))
+            elif v["subory"]:
+                self.stav.configure(text=f"✓ Hotovo – uložené: {v['subory']}. "
+                                         "Pred vytiahnutím kľúč bezpečne odober.", foreground=F["zelena"])
+        else:
+            self.ukaz_frontu()
+        self.uz_mame = co_uz_mame(self.ciel())
+        self.oznac_uz_mame()
+        self.ukaz_miesto()
+        self.aktualizuj_tlacidla()
+
+    def zmaz_vybrane(self):
+        subory = [self.vysledky[i] for i in sorted(self.vybrane)]
+        zoznam = "\n".join("•  " + s["nazov"] for s in subory[:8])
+        if len(subory) > 8:
+            zoznam += f"\n…a ďalších {len(subory) - 8}"
+        if not messagebox.askyesno(NAZOV, f"Natrvalo zmazať z kľúča {len(subory)} pesničiek?\n\n{zoznam}\n\n"
+                                          "Toto sa nedá vrátiť späť.", icon="warning"):
+            return
+        self.zastav_ukazku()
+        ciel = self.ciel()
+        for s in subory:
+            try:
+                os.remove(s["cesta"])
+            except OSError:
+                log.exception("Mazanie %s zlyhalo", s["cesta"])
+        # prázdne priečinky albumov tiež zmažeme (ale nikdy nie hlavný priečinok)
+        for koren, _, _ in sorted(os.walk(ciel), reverse=True):
+            if os.path.normpath(koren) != os.path.normpath(ciel) and not os.listdir(koren):
+                os.rmdir(koren)
+        log.info("Zmazané z kľúča: %d súborov", len(subory))
+        self.stav.configure(text=f"Zmazané: {len(subory)}.", foreground=F["sivy"])
+        self.uz_mame = co_uz_mame(ciel)
+        self.nacitaj_kluc()
+        self.ukaz_miesto()
+
+    # =====================================================================
+    # Rozšírený režim
+    # =====================================================================
+    def otvor_rozsirene(self):
+        if self.rozsirene_okno and self.rozsirene_okno.winfo_exists():
+            self.rozsirene_okno.lift()
+            self.rozsirene_okno.focus_force()
+        else:
+            self.rozsirene_okno = RozsireneOkno(self)
+
+    def uloz_volby(self):
+        self.nastavenia["rozsirene"] = self.volby
+        uloz_nastavenia(self.nastavenia)
+        self.uz_mame = co_uz_mame(self.ciel())
+        if self.rezim.get() == "kluc":
+            self.nacitaj_kluc()
+        else:
+            self.oznac_uz_mame()
+
+    def diagnostika(self):
+        """Text, ktorý dedko skopíruje a pošle Šimonovi."""
+        riadky = [
+            f"{NAZOV} {VERZIA}" + (" (.exe)" if getattr(sys, "frozen", False) else " (Python)"),
+            f"Windows:   {platform.platform()}",
+            f"Python:    {platform.python_version()}",
+            f"yt-dlp:    {yt_dlp.version.__version__}",
+            f"ffmpeg:    {'OK' if os.path.isfile(FFMPEG) else 'CHÝBA'}  {FFMPEG}",
+            f"deno:      {najdi_deno() or 'CHÝBA – YouTube nemusí fungovať'}",
+            f"pygame:    {pygame.version.ver if pygame else 'chýba (bez ukážky)'}",
+            f"Pillow:    {getattr(sys.modules.get('PIL'), '__version__', 'OK') if Image else 'chýba (bez obrázkov)'}",
+            f"Kľúče:     {', '.join(f'{k[:2]} {n}' for k, n in self.kluce) or 'žiadny'}",
+            f"Cieľ:      {self.ciel() or '-'}",
+            f"Voľné:     {velkost(self.volne_miesto()) if self.volne_miesto() is not None else '-'}",
+            f"Formát:    {self.format.get()}",
+            f"Voľby:     {json.dumps(self.volby, ensure_ascii=False)}",
+            f"Nastavenia: {SUBOR_NASTAVENI}",
+        ]
+        return "\n".join(riadky)
+
+    # =====================================================================
+    # Pošta od vedľajších vlákien (každých 100 ms)
+    # =====================================================================
+    def skontroluj_postu(self):
+        try:
+            while True:
+                sprava = self.posta.get_nowait()
+                druh = sprava[0]
+
+                if druh == "vysledky":
+                    self.hlada = False
+                    _, hladane, vysledky = sprava
+                    if self.rezim.get() != "kluc":
+                        self.pridaj_do_historie(hladane)
+                        self.vysledky = vysledky
+                        self.ukaz_vysledky()
+                        if not vysledky:
+                            self.ukaz_prazdny("Nič som nenašiel.")
+                    self.aktualizuj_tlacidla()
+
+                elif druh == "odkaz":
+                    self.hlada = False
+                    polozka = sprava[1]
+                    self.prepni_rezim("albumy" if polozka["album"] else "pesnicky")
+                    self.vysledky = [polozka]
+                    self.ukaz_vysledky()
+                    self.prepni("0")                       # rovno zaškrtnuté
+
+                elif druh == "obrazok":
+                    _, kolo, i, obr = sprava
+                    if kolo == self.kolo and self.tabulka.exists(str(i)):
+                        foto = ImageTk.PhotoImage(obr)
+                        self.obrazky[i] = foto
+                        self.tabulka.item(str(i), image=foto)
+
+                elif druh == "ukazka":
+                    _, ogg, nazov, dlzka, priecinok = sprava
+                    if self.hra is None:                   # medzitým to dedko zrušil
+                        shutil.rmtree(priecinok, ignore_errors=True)
+                    else:
+                        self.spusti_ukazku(ogg, nazov, dlzka, priecinok)
+
+                elif druh == "chyba_ukazky":
+                    self.zastav_ukazku()
+                    messagebox.showerror(NAZOV, sprava[1])
+
+                elif druh == "zacina":
+                    self.lista["value"] = 0
+                    self.ukaz_frontu(sprava[1]["polozka"]["nazov"])
+
+                elif druh == "priebeh":
+                    self.lista["value"] = sprava[2]
+                    self.ukaz_frontu(sprava[1])
+
+                elif druh == "hotova":
+                    self.vysledok_fronty["subory"] += sprava[2]
+                    self.uloha_skoncila()
+
+                elif druh == "zrusena":
+                    self.uloha_skoncila()
+                    if not self.v_procese:
+                        self.stav.configure(text="Sťahovanie zrušené.", foreground=F["sivy"])
+
+                elif druh == "zlyhala":
+                    self.vysledok_fronty["chyby"].append(f"{sprava[1]['polozka']['nazov']} – {sprava[2]}")
+                    self.uloha_skoncila()
+
+                elif druh in ("test", "aktualizacia"):
+                    if self.rozsirene_okno and self.rozsirene_okno.winfo_exists():
+                        self.rozsirene_okno.vysledok(druh, sprava[1], sprava[2])
+
+                elif druh == "chyba":
+                    self.hlada = False
+                    self.vysledky = []
+                    self.ukaz_vysledky()
+                    self.aktualizuj_tlacidla()
+                    messagebox.showerror(NAZOV, sprava[1])
+        except queue.Empty:
+            pass
+        self.after(100, self.skontroluj_postu)
+
+    def zavri(self):
+        if self.v_procese and not messagebox.askyesno(NAZOV, "Ešte sa sťahuje. Naozaj zavrieť?"):
+            return
+        self.zastav_ukazku()
+        log.info("Zatvorené")
+        self.destroy()
+
+
+# ---------------------------------------------------------------------------
+# Rozšírený režim – samostatné okno pre Šimona (Ctrl+Shift+R)
+# ---------------------------------------------------------------------------
+class RozsireneOkno(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(f"{NAZOV} – rozšírený režim")
+        self.geometry("800x800")
+        self.minsize(620, 560)
+        self.transient(app)
+        self.tk_prvky = []
+
+        obsah = ttk.Frame(self, padding=(28, 22, 28, 20))
+        obsah.pack(fill="both", expand=True)
+        ttk.Label(obsah, text="Rozšírený režim", style="Nadpis.TLabel").pack(anchor="w")
+        ttk.Label(obsah, text="Nastavenia, ktoré dedko nepotrebuje vidieť, a nástroje na pomoc na diaľku.",
+                  style="Maly.TLabel").pack(anchor="w", pady=(0, 14))
+
+        # ----- nastavenia
+        self.nadpis(obsah, "Nastavenia")
+        v = app.volby
+        self.p_hlasitost = tk.BooleanVar(value=v["hlasitost"])
+        self.p_lufs = tk.IntVar(value=v["lufs"])
+        self.p_priecinok = tk.StringVar(value=v["priecinok"])
+        self.p_diakritika = tk.BooleanVar(value=v["diakritika"])
+        self.p_cislovanie = tk.BooleanVar(value=v["cislovanie"])
+        self.p_pocet = tk.IntVar(value=v["pocet"])
+
+        mriezka = ttk.Frame(obsah)
+        mriezka.pack(fill="x")
+        mriezka.columnconfigure(1, weight=1)
+        r = 0
+        ttk.Checkbutton(mriezka, text="Zjednotiť hlasitosť pesničiek", variable=self.p_hlasitost).grid(
+            row=r, column=0, sticky="w", pady=3)
+        lufs = ttk.Frame(mriezka)
+        lufs.grid(row=r, column=1, sticky="e")
+        ttk.Label(lufs, text="cieľ", style="Maly.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Spinbox(lufs, from_=-23, to=-9, textvariable=self.p_lufs, width=5, font="p_maly").pack(side="left")
+        ttk.Label(lufs, text="LUFS  (−14 = ako Spotify, −23 = ticho)", style="Maly.TLabel").pack(side="left", padx=(6, 0))
+        r += 1
+        ttk.Checkbutton(mriezka, text="Bez diakritiky v názvoch (staršie rádiá)", variable=self.p_diakritika).grid(
+            row=r, column=0, columnspan=2, sticky="w", pady=3)
+        r += 1
+        ttk.Checkbutton(mriezka, text="Číslovať skladby v albumoch (01, 02…)", variable=self.p_cislovanie).grid(
+            row=r, column=0, columnspan=2, sticky="w", pady=3)
+        r += 1
+        ttk.Label(mriezka, text="Priečinok na kľúči", style="Maly.TLabel").grid(row=r, column=0, sticky="w", pady=(8, 3))
+        ttk.Entry(mriezka, textvariable=self.p_priecinok, font="p_maly", width=20).grid(
+            row=r, column=1, sticky="e", pady=(8, 3))
+        r += 1
+        ttk.Label(mriezka, text="Počet výsledkov hľadania", style="Maly.TLabel").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Spinbox(mriezka, from_=5, to=50, increment=5, textvariable=self.p_pocet, width=5,
+                    font="p_maly").grid(row=r, column=1, sticky="e", pady=3)
+        r += 1
+        tlacidla = ttk.Frame(mriezka)
+        tlacidla.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Button(tlacidla, text="Uložiť", style="Hlavne.TButton", command=self.uloz).pack(side="left")
+        ttk.Button(tlacidla, text="Predvolené", command=self.predvolene).pack(side="left", padx=(8, 0))
+        self.ulozene = ttk.Label(tlacidla, text="", style="Maly.TLabel")
+        self.ulozene.pack(side="left", padx=(12, 0))
+
+        # ----- diagnostika
+        self.nadpis(obsah, "Diagnostika")
+        self.diag = self.tk_prvok(tk.Text(obsah, height=7, font=("Consolas", 10), relief="flat", wrap="none",
+                                          borderwidth=0, highlightthickness=1), bg="pozadie", fg="text")
+        self.diag.pack(fill="x")
+        nastroje = ttk.Frame(obsah)
+        nastroje.pack(fill="x", pady=(8, 0))
+        ttk.Button(nastroje, text="Kopírovať diagnostiku", command=self.kopiruj).pack(side="left")
+        ttk.Button(nastroje, text="Test YouTube", command=self.test).pack(side="left", padx=(8, 0))
+        self.tl_aktualizuj = ttk.Button(nastroje, text="Aktualizovať yt-dlp", command=self.aktualizuj)
+        self.tl_aktualizuj.pack(side="left", padx=(8, 0))
+        if getattr(sys, "frozen", False):
+            self.tl_aktualizuj.state(["disabled"])        # v .exe treba znova spustiť 3 - Vyrob aplikaciu.bat
+        self.vysledok_napis = ttk.Label(nastroje, text="", style="Maly.TLabel")
+        self.vysledok_napis.pack(side="left", padx=(12, 0))
+
+        # ----- záznam
+        hlavicka = self.nadpis(obsah, "Záznam (posledné riadky)")
+        odkaz = ttk.Label(hlavicka, text="Otvoriť priečinok", style="Odkaz.TLabel", cursor="hand2")
+        odkaz.pack(side="right")
+        odkaz.bind("<Button-1>", lambda e: self.otvor_priecinok())
+        ram = ttk.Frame(obsah)
+        ram.pack(fill="both", expand=True)
+        self.zaznam = self.tk_prvok(tk.Text(ram, font=("Consolas", 9), relief="flat", wrap="none",
+                                            borderwidth=0, highlightthickness=1), bg="pozadie", fg="sivy")
+        posuvnik = ttk.Scrollbar(ram, orient="vertical", command=self.zaznam.yview)
+        self.zaznam.configure(yscrollcommand=posuvnik.set)
+        posuvnik.pack(side="right", fill="y")
+        self.zaznam.pack(side="left", fill="both", expand=True)
+
+        ttk.Label(obsah, text="Skratky: F1 v hlavnom okne", style="Maly.TLabel").pack(anchor="w", pady=(10, 0))
+
+        self.obnov()
+        self.prefarbi()
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def tk_prvok(self, widget, bg="pozadie", fg=None):
+        self.tk_prvky.append((widget, bg, fg))
+        return widget
+
+    def nadpis(self, rodic, text):
+        riadok = ttk.Frame(rodic)
+        riadok.pack(fill="x", pady=(16, 8))
+        ttk.Label(riadok, text=text, style="Hrube.TLabel").pack(side="left")
+        return riadok
+
+    def prefarbi(self):
+        self.configure(bg=F["pozadie"])
+        for widget, bg, fg in self.tk_prvky:
+            widget.configure(bg=F[bg], highlightbackground=F["okraj"], highlightcolor=F["okraj"])
+            if fg:
+                widget.configure(fg=F[fg], insertbackground=F["text"])
+        tmavy_titulok(self, self.app.tmavy)
+
+    def obnov(self):
+        self.diag.configure(state="normal")
+        self.diag.delete("1.0", "end")
+        self.diag.insert("1.0", self.app.diagnostika())
+        self.diag.configure(state="disabled")
+        self.zaznam.configure(state="normal")
+        self.zaznam.delete("1.0", "end")
+        try:
+            with open(SUBOR_ZAZNAMU, encoding="utf-8", errors="replace") as f:
+                self.zaznam.insert("1.0", "".join(f.readlines()[-200:]))
+        except OSError:
+            self.zaznam.insert("1.0", "(záznam je zatiaľ prázdny)")
+        self.zaznam.see("end")
+        self.zaznam.configure(state="disabled")
+
+    def uloz(self):
+        try:
+            lufs = max(-23, min(-9, int(self.p_lufs.get())))
+            pocet = max(5, min(50, int(self.p_pocet.get())))
+        except (tk.TclError, ValueError):
+            self.ulozene.configure(text="Skontroluj čísla.", foreground=F["cerveny_text"])
+            return
+        priecinok = ciste_meno(self.p_priecinok.get(), bez_diakritiky=False) if self.p_priecinok.get().strip() else "Hudba"
+        self.app.volby.update({
+            "hlasitost": self.p_hlasitost.get(), "lufs": lufs, "priecinok": priecinok,
+            "diakritika": self.p_diakritika.get(), "cislovanie": self.p_cislovanie.get(), "pocet": pocet,
+        })
+        self.p_lufs.set(lufs)
+        self.p_pocet.set(pocet)
+        self.p_priecinok.set(priecinok)
+        self.app.uloz_volby()
+        log.info("Rozšírené nastavenia: %s", self.app.volby)
+        self.ulozene.configure(text="✓ Uložené", foreground=F["zelena"])
+        self.obnov()
+
+    def predvolene(self):
+        for premenna, kluc in ((self.p_hlasitost, "hlasitost"), (self.p_lufs, "lufs"),
+                               (self.p_priecinok, "priecinok"), (self.p_diakritika, "diakritika"),
+                               (self.p_cislovanie, "cislovanie"), (self.p_pocet, "pocet")):
+            premenna.set(PREDVOLBY[kluc])
+        self.uloz()
+
+    def kopiruj(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.app.diagnostika())
+        self.vysledok_napis.configure(text="✓ Skopírované – vlož do správy", foreground=F["zelena"])
+
+    def test(self):
+        self.vysledok_napis.configure(text="Testujem YouTube…", foreground=F["sivy"])
+        threading.Thread(target=test_youtube, args=(self.app.posta,), daemon=True).start()
+
+    def aktualizuj(self):
+        self.tl_aktualizuj.state(["disabled"])
+        self.vysledok_napis.configure(text="Aktualizujem…", foreground=F["sivy"])
+        threading.Thread(target=aktualizuj_ytdlp, args=(self.app.posta,), daemon=True).start()
+
+    def vysledok(self, druh, ok, text):
+        self.vysledok_napis.configure(text=text[:80], foreground=F["zelena"] if ok else F["cerveny_text"])
+        if druh == "aktualizacia":
+            self.tl_aktualizuj.state(["!disabled"])
+        self.obnov()
+
+    def otvor_priecinok(self):
+        os.makedirs(PRIECINOK_NASTAVENI, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(PRIECINOK_NASTAVENI)
+        else:
+            webbrowser.open(PRIECINOK_NASTAVENI)
+
+
+if __name__ == "__main__":
+    nastav_zaznam()
+    if os.name == "nt":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)   # ostré písmo na veľkých monitoroch
+        except Exception:
+            pass
+    Aplikacia().mainloop()
