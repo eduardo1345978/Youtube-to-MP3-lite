@@ -12,7 +12,8 @@ if errorlevel 1 (
 )
 echo  === Instalujem potrebne kniznice ===
 python -m pip install --upgrade pip
-python -m pip install --upgrade "yt-dlp[default]" imageio-ffmpeg deno pygame-ce pillow
+python -m pip install -r requirements.txt
+python -m pip install --upgrade "yt-dlp[default]"
 echo.
 echo  Hotovo! Mozes spustit  2 - Spusti.bat  alebo si vyrobit instalator cez  3 - Vyrob aplikaciu.bat
 pause

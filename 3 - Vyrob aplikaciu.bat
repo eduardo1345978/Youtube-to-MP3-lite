@@ -3,7 +3,8 @@ chcp 65001 >nul
 title YouTube na MP3 - vyrabam aplikaciu
 cd /d "%~dp0"
 echo  === 1/4 Aktualizujem kniznice a PyInstaller ===
-python -m pip install --upgrade --quiet "yt-dlp[default]" imageio-ffmpeg deno pygame-ce pillow pyinstaller
+python -m pip install --quiet -r requirements.txt
+python -m pip install --upgrade --quiet "yt-dlp[default]"
 if errorlevel 1 ( echo Chyba pri instalacii. & pause & exit /b )
 
 rem cesta k deno.exe, ktory treba pribalit vedla programu

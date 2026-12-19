@@ -4,7 +4,7 @@
 
 Jednoduchý program pre Windows, ktorý vyhľadá hudbu na YouTube, dovolí si ju vypočuť
 a uloží ju na USB kľúč tak, aby ju zahralo autorádio.
-Robený pre dedka – veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
+Veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
 
 ![Hlavné okno](obrazky/svetly.png)
 
@@ -20,7 +20,13 @@ Robený pre dedka – veľké tlačidlá, nič zbytočné, všetko na jednom mie
 - **USB kľúč sa nájde sám**, dá sa aj bezpečne odobrať priamo z programu.
 - Albumy idú do vlastného priečinka, skladby sú očíslované **01, 02…**, názvy sú bez diakritiky (staršie rádiá ju nevedia).
 - **Tmavý režim**, **väčšie písmo**, **história hľadania**, obrázky pesničiek a albumov.
+- **Celá obrazovka** (F11) – pri veľkom okne sa ukáže **bočný panel**: detail pesničky s obalom,
+  fronta, **obľúbení interpreti**, kľúč a história.
+- **Automatická aktualizácia** – program sám zistí novú verziu v Releases, stiahne ju,
+  overí SHA-256 a nainštaluje.
 - **Bezpečné** – berie len odkazy z YouTube, nikdy neprepíše existujúci súbor, pred mazaním sa pýta.
+
+![Veľké okno s bočným panelom](obrazky/velke-okno.png)
 
 | Tmavý režim | Na kľúči |
 |---|---|
@@ -71,6 +77,7 @@ stačí **Ďalšie informácie → Spustiť aj tak**.
 | `Ctrl+1` / `2` / `3` | Pesničky / Albumy / Na kľúči |
 | `Ctrl+D` | tmavý režim |
 | `Ctrl +` / `Ctrl −` | väčšie / menšie písmo |
+| `F11` | celá obrazovka |
 | `F1` | zoznam skratiek |
 | `Ctrl+Shift+R` | rozšírený režim |
 
@@ -79,7 +86,7 @@ stačí **Ďalšie informácie → Spustiť aj tak**.
 Skryté okno (`Ctrl+Shift+R`) na pomoc na diaľku:
 
 - **Nastavenia** – zjednotenie hlasitosti a jej cieľ, diakritika v názvoch, číslovanie albumov,
-  názov priečinka na kľúči, počet výsledkov hľadania.
+  názov priečinka na kľúči, počet výsledkov hľadania, kontrola aktualizácií.
 - **Diagnostika** – verzie súčastí, kľúč, voľné miesto; tlačidlo **Kopírovať diagnostiku**.
 - **Test YouTube** a **Aktualizovať yt-dlp**.
 - **Záznam** – chyby aj s detailmi sa zapisujú do `%APPDATA%\YouTubeNaMP3\zaznam.txt`.
@@ -98,6 +105,11 @@ Skryté okno (`Ctrl+Shift+R`) na pomoc na diaľku:
 | vlákna + `queue` | pomalé veci bežia bokom, okno nezamrzne |
 
 Všetko je v jednom súbore [`youtube_na_mp3.pyw`](youtube_na_mp3.pyw), s komentármi po slovensky.
+
+## Bezpečnosť
+
+Pripnuté verzie knižníc, SHA-256 pri každom vydaní, aktualizácie len z tohto repozitára s overením.
+Podrobnosti a návod na overenie inštalátora: **[BEZPECNOST.md](BEZPECNOST.md)**.
 
 ## Upozornenie
 

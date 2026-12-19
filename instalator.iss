@@ -2,7 +2,7 @@
 ; ponuka Štart, ikona na ploche, odinštalovanie cez Nastavenia -> Aplikácie.
 #define Nazov "YouTube na MP3"
 #ifndef Verzia
-  #define Verzia "1.1.0"
+  #define Verzia "1.2.0"
 #endif
 
 [Setup]
@@ -24,6 +24,9 @@ OutputBaseFilename={#Nazov} - Instalator
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; pri aktualizácii zavrie bežiaci program, aby sa dal prepísať
+CloseApplications=force
+RestartApplications=no
 
 [Languages]
 Name: "sk"; MessagesFile: "compiler:Languages\Slovak.isl"
@@ -39,4 +42,4 @@ Name: "{autoprograms}\{#Nazov}"; Filename: "{app}\{#Nazov}.exe"
 Name: "{autodesktop}\{#Nazov}"; Filename: "{app}\{#Nazov}.exe"; Tasks: plocha
 
 [Run]
-Filename: "{app}\{#Nazov}.exe"; Description: "Spustiť {#Nazov}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#Nazov}.exe"; Description: "Spustiť {#Nazov}"; Flags: nowait postinstall
