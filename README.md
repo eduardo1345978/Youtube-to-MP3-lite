@@ -1,5 +1,7 @@
 # YouTube na MP3
 
+[![Build](../../actions/workflows/build.yml/badge.svg)](../../actions/workflows/build.yml)
+
 Jednoduchý program pre Windows, ktorý vyhľadá hudbu na YouTube, dovolí si ju vypočuť
 a uloží ju na USB kľúč tak, aby ju zahralo autorádio.
 Robený pre dedka – veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
@@ -24,7 +26,16 @@ Robený pre dedka – veľké tlačidlá, nič zbytočné, všetko na jednom mie
 |---|---|
 | ![Tmavý režim](obrazky/tmavy.png) | ![Na kľúči](obrazky/na-kluci.png) |
 
-## Inštalácia
+## Stiahnuť hotový program
+
+Najjednoduchšie: v **[Releases](../../releases/latest)** stiahni `YouTube na MP3 - Instalator.exe` a spusti ho.
+Python ani nič iné netreba.
+
+Inštalátor sa zostavuje sám cez GitHub Actions ([`build.yml`](.github/workflows/build.yml)):
+pri novom tagu `v…`, po kliknutí na **Actions → Build → Run workflow**
+a automaticky každý pondelok, aby mal vždy najnovšie yt-dlp.
+
+## Inštalácia zo zdrojového kódu
 
 1. Nainštaluj [Python](https://www.python.org/downloads/) – pri inštalácii zaškrtni **„Add python.exe to PATH“**.
 2. Spusti **`1 - Instaluj.bat`** – nainštaluje knižnice (yt-dlp, ffmpeg, deno, pygame, Pillow).

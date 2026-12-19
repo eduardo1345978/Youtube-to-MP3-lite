@@ -1,7 +1,9 @@
 ﻿; Inno Setup – vyrobí normálny inštalátor (ako majú bežné programy):
 ; ponuka Štart, ikona na ploche, odinštalovanie cez Nastavenia -> Aplikácie.
 #define Nazov "YouTube na MP3"
-#define Verzia "1.1.0"
+#ifndef Verzia
+  #define Verzia "1.1.0"
+#endif
 
 [Setup]
 AppId={{6F1C2B7E-4D3A-4E8B-9C21-5A7D0E3F9B10}
