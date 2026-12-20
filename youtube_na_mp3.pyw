@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.9.1"
+VERZIA = "1.10.0"
 
 try:
     import yt_dlp
@@ -1422,6 +1422,9 @@ def nastav_styl(okno, zvacsenie=1.0):
     s.configure("BannerOdkaz.TLabel", background=F["riadok_vybrany"], foreground=F["modry_text"],
                 font=("p_hrube"))
     s.configure("Detail.TLabel", font="p_hrube")
+    s.configure("Sekcia.TLabel", foreground=F["sivy"], font="p_maly")
+    s.configure("Velky.TLabel", font="p_nadpis")
+    s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
     s.configure("Detail.TButton", padding=(10, 5))
 
     s.configure("TButton", background=F["tlacidlo"], foreground=F["text"], borderwidth=1,
@@ -1647,6 +1650,7 @@ class Aplikacia(tk.Tk):
         # ----- spodok (pridaný prvý, aby bol vždy viditeľný)
         spodok = self.spodok = ttk.Frame(obsah)
         spodok.pack(fill="x", side="bottom")
+        self.tk_prvok(tk.Frame(spodok, height=1), bg="okraj").pack(fill="x", pady=(0, 14))
 
         self.volby_ram = ttk.Frame(spodok)
         self.volby_ram.pack(fill="x")
@@ -1719,6 +1723,7 @@ class Aplikacia(tk.Tk):
         # ----- hlavička: nadpis, záložky, tmavý režim, písmo
         hore = self.hore = ttk.Frame(obsah)
         hore.pack(fill="x")
+        self.tk_prvok(tk.Frame(obsah, height=2), bg="text").pack(fill="x", pady=(14, 0))
         ttk.Label(hore, text=NAZOV, style="Nadpis.TLabel").pack(side="left")
         self.tl_pismo = self.tk_prvok(tk.Label(hore, text="Aa", font="p_zalozka", cursor="hand2"), fg="sivy")
         self.tl_pismo.pack(side="right", padx=(18, 0))
@@ -1765,10 +1770,10 @@ class Aplikacia(tk.Tk):
         self.suhrn_kluca.pack(side="left")
         self.tl_oprav = ttk.Label(self.riadok_kluca, text="", style="Odkaz.TLabel", cursor="hand2")
         self.tl_oprav.bind("<Button-1>", lambda e: self.oprav_problemy())
-        self.tl_kontrola = ttk.Label(self.riadok_kluca, text="🔍 Skontrolovať kľúč", style="Odkaz.TLabel",
+        self.tl_kontrola = ttk.Label(self.riadok_kluca, text="Skontrolovať kľúč", style="Odkaz.TLabel",
                                      cursor="hand2")
         self.tl_kontrola.pack(side="right")
-        self.tl_napln = ttk.Label(self.riadok_kluca, text="🎲 Naplniť kľúč", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_napln = ttk.Label(self.riadok_kluca, text="Naplniť kľúč", style="Odkaz.TLabel", cursor="hand2")
         self.tl_napln.pack(side="right", padx=(0, 18))
         self.tl_napln.bind("<Button-1>", lambda e: self.napln_kluc())
         self.tl_kontrola.bind("<Button-1>", lambda e: self.skontroluj())
@@ -1788,12 +1793,18 @@ class Aplikacia(tk.Tk):
                                                cursor="hand2")
         vsetky.pack(side="right")
         vsetky.bind("<Button-1>", lambda e: self.vyber_vsetko(None))
-        self.tl_mix = ttk.Label(self.album_lista, text="🚗 Mix na cestu", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_mix = ttk.Label(self.album_lista, text="Mix na cestu", style="Odkaz.TLabel", cursor="hand2")
         self.tl_mix.bind("<Button-1>", lambda e: self.mix_na_cestu())
         self.otvoreny_album = None
         self.pohlad = None                 # None = výsledky hľadania, "album", "interpret"
         self.zasobnik = []                 # predchádzajúce zoznamy (na tlačidlo Späť)
 
+        # veľký nadpis nad výsledkami: "Aphex Twin   7 výsledkov"
+        self.nadpis_vysl = ttk.Frame(obsah)
+        self.nadpis_vysl_text = ttk.Label(self.nadpis_vysl, text="", style="Velky.TLabel")
+        self.nadpis_vysl_text.pack(side="left")
+        self.nadpis_vysl_pocet = ttk.Label(self.nadpis_vysl, text="", style="Maly.TLabel")
+        self.nadpis_vysl_pocet.pack(side="left", padx=(14, 0), pady=(px(10), 0))
         self.ram_zoznamu = ttk.Frame(obsah)
         self.ram_zoznamu.pack(fill="both", expand=True, pady=(0, 14))
         self.tabulka = ttk.Treeview(self.ram_zoznamu, columns=("hraj", "vyber", "nazov", "kanal", "info"),
@@ -1825,7 +1836,7 @@ class Aplikacia(tk.Tk):
         self.menu.add_command(label="Otvoriť na YouTube", command=self.otvor_youtube)
         self.menu.add_command(label="Zobraziť interpreta",
                               command=lambda: self.otvor_interpreta(self.interpret(self.vysledky[self.menu_riadok])))
-        self.menu.add_command(label="🚗 Mix na cestu od tohto interpreta",
+        self.menu.add_command(label="Mix na cestu od tohto interpreta",
                               command=lambda: (setattr(self, "po_nacitani_mix", True),
                                                self.otvor_interpreta(self.interpret(self.vysledky[self.menu_riadok]))))
         self.menu.add_command(label="☆ Pridať/odobrať interpreta z obľúbených",
@@ -2144,6 +2155,20 @@ class Aplikacia(tk.Tk):
         self.ukaz_prazdny()
         self.aktualizuj_tlacidla()
         self.ukaz_detail()
+        self.obnov_nadpis_vysledkov()
+
+    def obnov_nadpis_vysledkov(self):
+        """Veľký nadpis s tým, čo hľadáš, a počtom výsledkov (len pri hľadaní)."""
+        text = self.pole.get().strip()
+        if self.vysledky and self.rezim.get() != "kluc" and self.pohlad is None and text:
+            album = self.rezim.get() == "albumy"
+            self.nadpis_vysl_text.configure(text=text if len(text) < 40 else text[:38] + "…")
+            self.nadpis_vysl_pocet.configure(text=kusov(len(self.vysledky), "album" if album else "pesnička",
+                                                        "albumy" if album else "pesničky",
+                                                        "albumov" if album else "pesničiek"))
+            self.nadpis_vysl.pack(fill="x", pady=(0, 10), before=self.ram_zoznamu)
+        else:
+            self.nadpis_vysl.pack_forget()
 
     def ukaz_prazdny(self, text=None):
         if text is None:
@@ -2324,7 +2349,7 @@ class Aplikacia(tk.Tk):
             vybrane += 1
             if vybrane >= pocet:
                 break
-        self.stav.configure(text=f"🚗 Vybraté: {kusov(vybrane, 'pesnička', 'pesničky', 'pesničiek')} – stlač Stiahnuť.",
+        self.stav.configure(text=f"Vybraté: {kusov(vybrane, 'pesnička', 'pesničky', 'pesničiek')} – stlač Stiahnuť.",
                             foreground=F["sivy"])
 
     def otvor_interpreta(self, meno):
@@ -2871,7 +2896,7 @@ class Aplikacia(tk.Tk):
         self.vysledky = subory_na_kluci(ciel)
         spolu = sum(os.path.getsize(v["cesta"]) for v in self.vysledky)
         self.tl_oprav.pack_forget()
-        self.tl_kontrola.configure(text="🔍 Skontrolovať kľúč")
+        self.tl_kontrola.configure(text="Skontrolovať kľúč")
         if ciel:
             self.suhrn_kluca.configure(text=f"{kusov(len(self.vysledky), 'pesnička', 'pesničky', 'pesničiek')}"
                                             f"  ·  {velkost(spolu)}  ·  {ciel}")
@@ -3065,17 +3090,17 @@ class Aplikacia(tk.Tk):
                               webbrowser.open(self.vysledky[self.aktivny].get("odkaz", "")))
         self.b_detail_ciara = self.tk_prvok(tk.Frame(b, height=1), bg="okraj")
 
-        self.b_fronta_nadpis = ttk.Label(b, text="Fronta", style="Hrube.TLabel")
+        self.b_fronta_nadpis = ttk.Label(b, text="FRONTA", style="Sekcia.TLabel")
         self.b_fronta = ttk.Frame(b)
         self.b_vycistit = ttk.Label(b, text="Vyčistiť zoznam", style="Odkaz.TLabel", cursor="hand2")
         self.b_vycistit.bind("<Button-1>", lambda e: self.vycisti_frontu())
 
-        self.b_obl_nadpis = ttk.Label(b, text="Obľúbení", style="Hrube.TLabel")
+        self.b_obl_nadpis = ttk.Label(b, text="OBĽÚBENÍ", style="Sekcia.TLabel")
         self.b_obl_nadpis.pack(anchor="w")
         self.b_oblubeni = ttk.Frame(b)
         self.b_oblubeni.pack(fill="x", pady=(6, 0))
 
-        ttk.Label(b, text="Kľúč", style="Hrube.TLabel").pack(anchor="w", pady=(18, 0))
+        ttk.Label(b, text="KĽÚČ", style="Sekcia.TLabel").pack(anchor="w", pady=(18, 0))
         self.b_kluc_nazov = ttk.Label(b, text="", style="Maly.TLabel")
         self.b_kluc_nazov.pack(anchor="w", pady=(6, 4))
         self.b_kluc_lista = ttk.Progressbar(b, maximum=100, style="Kluc.Horizontal.TProgressbar")
@@ -3085,7 +3110,7 @@ class Aplikacia(tk.Tk):
         self.b_kluc_otvor = ttk.Label(b, text="Otvoriť priečinok na kľúči", style="Odkaz.TLabel", cursor="hand2")
         self.b_kluc_otvor.bind("<Button-1>", lambda e: self.otvor_ciel())
 
-        ttk.Label(b, text="Naposledy hľadané", style="Hrube.TLabel").pack(anchor="w", pady=(18, 0))
+        ttk.Label(b, text="NAPOSLEDY HĽADANÉ", style="Sekcia.TLabel").pack(anchor="w", pady=(18, 0))
         self.b_historia = ttk.Frame(b)
         self.b_historia.pack(fill="x", pady=(6, 0))
 
@@ -3434,7 +3459,7 @@ class Aplikacia(tk.Tk):
 
                 elif druh == "kontrola_hotova":
                     self.kontroluje = False
-                    self.tl_kontrola.configure(text="🔍 Skontrolovať znova")
+                    self.tl_kontrola.configure(text="Skontrolovať znova")
                     if sprava[1] == self.kolo and self.rezim.get() == "kluc":
                         self.ukaz_vysledok_kontroly()
 
