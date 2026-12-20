@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.8.0"
+VERZIA = "1.9.0"
 
 try:
     import yt_dlp
@@ -1362,35 +1362,36 @@ def aktualizuj_ytdlp(posta):
 # ---------------------------------------------------------------------------
 # Farby: svetlý a tmavý režim (Windows 10). F = práve používané farby.
 # ---------------------------------------------------------------------------
+# Svetlý: biela, čierna, jedna červená (švajčiarsky štýl). Tmavý: čistá čierna a biela.
 SVETLA = {
-    "pozadie": "#ffffff", "text": "#1f1f1f", "sivy": "#6b6b6b", "napoveda": "#9a9a9a",
-    "okraj": "#d9d9d9", "pole_okraj": "#c8c8c8",
-    "tlacidlo": "#e5e5e5", "tlacidlo_hover": "#d6d6d6", "tlacidlo_stlacene": "#cccccc",
-    "tlacidlo_vypnute": "#f0f0f0", "text_vypnute": "#a0a0a0",
-    "riadok_vybrany": "#eaf3fc", "riadok_zmazat": "#fbeceb", "riadok_aktivny": "#f3f3f3",
-    "lista": "#e6e6e6", "obrazok": "#eeeeee",
-    "modra": "#0078d7", "modra_hover": "#1a86d9", "modra_stlacena": "#005a9e", "modra_vypnuta": "#cce4f7",
-    "modry_text": "#0078d7", "zelena": "#107c10",
-    "cervena": "#c42b1c", "cervena_hover": "#d4483a", "cervena_stlacena": "#a52315",
-    "cervena_vypnuta": "#f3d1cd", "cerveny_text": "#c42b1c",
+    "pozadie": "#ffffff", "text": "#111111", "sivy": "#6e6e6e", "napoveda": "#a0a0a0",
+    "okraj": "#e4e4e4", "pole_okraj": "#111111",
+    "tlacidlo": "#ffffff", "tlacidlo_hover": "#f2f2f2", "tlacidlo_stlacene": "#e6e6e6",
+    "tlacidlo_vypnute": "#ffffff", "text_vypnute": "#b5b5b5", "tlacidlo_okraj": "#111111",
+    "riadok_vybrany": "#f4f4f4", "riadok_zmazat": "#fdeced", "riadok_aktivny": "#fafafa",
+    "lista": "#e4e4e4", "obrazok": "#111111",
+    "modra": "#e3262f", "modra_hover": "#ec3e46", "modra_stlacena": "#c11c24", "modra_vypnuta": "#f4c4c6",
+    "na_akcente": "#ffffff", "modry_text": "#111111", "zelena": "#111111",
+    "cervena": "#111111", "cervena_hover": "#333333", "cervena_stlacena": "#000000",
+    "cervena_vypnuta": "#d0d0d0", "cerveny_text": "#e3262f",
 }
 TMAVA = {
-    "pozadie": "#202020", "text": "#f3f3f3", "sivy": "#a6a6a6", "napoveda": "#7a7a7a",
-    "okraj": "#3a3a3a", "pole_okraj": "#5a5a5a",
-    "tlacidlo": "#333333", "tlacidlo_hover": "#3d3d3d", "tlacidlo_stlacene": "#2a2a2a",
-    "tlacidlo_vypnute": "#2a2a2a", "text_vypnute": "#6b6b6b",
-    "riadok_vybrany": "#1b3550", "riadok_zmazat": "#4a2222", "riadok_aktivny": "#2c2c2c",
-    "lista": "#333333", "obrazok": "#333333",
-    "modra": "#0078d7", "modra_hover": "#1a86d9", "modra_stlacena": "#005a9e", "modra_vypnuta": "#1d3a52",
-    "modry_text": "#4cc2ff", "zelena": "#6ccb5f",
-    "cervena": "#c42b1c", "cervena_hover": "#d4483a", "cervena_stlacena": "#a52315",
-    "cervena_vypnuta": "#4a2222", "cerveny_text": "#ff99a4",
+    "pozadie": "#000000", "text": "#ffffff", "sivy": "#8a8a8a", "napoveda": "#5c5c5c",
+    "okraj": "#1f1f1f", "pole_okraj": "#ffffff",
+    "tlacidlo": "#000000", "tlacidlo_hover": "#141414", "tlacidlo_stlacene": "#222222",
+    "tlacidlo_vypnute": "#000000", "text_vypnute": "#4a4a4a", "tlacidlo_okraj": "#5c5c5c",
+    "riadok_vybrany": "#161616", "riadok_zmazat": "#2a0d0e", "riadok_aktivny": "#0c0c0c",
+    "lista": "#2a2a2a", "obrazok": "#ffffff",
+    "modra": "#ffffff", "modra_hover": "#e6e6e6", "modra_stlacena": "#cccccc", "modra_vypnuta": "#2a2a2a",
+    "na_akcente": "#000000", "modry_text": "#ffffff", "zelena": "#ffffff",
+    "cervena": "#ff3b30", "cervena_hover": "#ff5a50", "cervena_stlacena": "#d92b21",
+    "cervena_vypnuta": "#2a0d0e", "cerveny_text": "#ff5a50",
 }
 F = dict(SVETLA)
 PISMO = "Segoe UI"
 
 # Pomenované písma: keď zmeníme ich veľkosť, zmení sa naraz v celom okne.
-VELKOSTI = {"maly": 11, "normal": 12, "pole": 13, "tlacidlo": 13, "nadpis": 20,
+VELKOSTI = {"maly": 10, "normal": 12, "pole": 16, "tlacidlo": 13, "nadpis": 26,
             "zalozka": 12, "zalozka_hrube": 12, "hrube": 12}
 
 
@@ -1409,7 +1410,7 @@ def nastav_styl(okno, zvacsenie=1.0):
     s.configure(".", background=F["pozadie"], foreground=F["text"], font="p_normal",
                 bordercolor=F["okraj"], lightcolor=F["pozadie"], darkcolor=F["pozadie"], focuscolor=F["modra"],
                 fieldbackground=F["pozadie"], insertcolor=F["text"], selectbackground=F["modra"],
-                selectforeground="white", troughcolor=F["lista"])
+                selectforeground=F["na_akcente"], troughcolor=F["lista"])
     s.configure("TFrame", background=F["pozadie"])
     s.configure("TLabel", background=F["pozadie"], foreground=F["text"], font="p_normal")
     s.configure("Nadpis.TLabel", font="p_nadpis")
@@ -1424,18 +1425,20 @@ def nastav_styl(okno, zvacsenie=1.0):
     s.configure("Detail.TButton", padding=(10, 5))
 
     s.configure("TButton", background=F["tlacidlo"], foreground=F["text"], borderwidth=1,
-                bordercolor=F["tlacidlo"], padding=(14, 7), relief="flat", font="p_maly")
+                bordercolor=F["tlacidlo_okraj"], lightcolor=F["tlacidlo"], darkcolor=F["tlacidlo"],
+                padding=(14, 7), relief="flat", font="p_maly")
     s.map("TButton", background=[("disabled", F["tlacidlo_vypnute"]), ("pressed", F["tlacidlo_stlacene"]),
                                  ("active", F["tlacidlo_hover"])],
           foreground=[("disabled", F["text_vypnute"])],
-          bordercolor=[("active", F["tlacidlo_hover"])])
+          bordercolor=[("disabled", F["okraj"])])
 
     for meno, k in (("Hlavne", "modra"), ("Zmazat", "cervena")):
-        s.configure(f"{meno}.TButton", background=F[k], foreground="white", bordercolor=F[k],
+        s.configure(f"{meno}.TButton", background=F[k], foreground=F["na_akcente"] if k == "modra" else "#ffffff",
+                    bordercolor=F[k], lightcolor=F[k], darkcolor=F[k],
                     font="p_tlacidlo", padding=(20, 12))
         s.map(f"{meno}.TButton",
               background=[("disabled", F[k + "_vypnuta"]), ("pressed", F[k + "_stlacena"]), ("active", F[k + "_hover"])],
-              foreground=[("disabled", "white" if F["pozadie"] == SVETLA["pozadie"] else F["text_vypnute"])],
+              foreground=[("disabled", F["text_vypnute"])],
               bordercolor=[("active", F[k + "_hover"]), ("disabled", F[k + "_vypnuta"])])
 
     for widget in ("TCombobox", "TSpinbox", "TEntry"):
@@ -1453,7 +1456,7 @@ def nastav_styl(okno, zvacsenie=1.0):
                 lowerbordercolor=F["pole_okraj"])
     s.map("TCheckbutton", background=[("active", F["pozadie"])],
           indicatorbackground=[("selected", F["modra"]), ("active", F["tlacidlo_hover"])],
-          indicatorforeground=[("selected", "white")])
+          indicatorforeground=[("selected", F["na_akcente"])])
 
     s.configure("Treeview", background=F["pozadie"], fieldbackground=F["pozadie"], foreground=F["text"],
                 rowheight=px(48 * zvacsenie), font="p_normal", borderwidth=0)
@@ -1812,11 +1815,11 @@ class Aplikacia(tk.Tk):
             if fg:
                 widget.configure(fg=F[fg])
         self.tl_rezim.configure(text="☀" if self.tmavy else "☾")
-        self.menu.configure(bg=F["pozadie"], fg=F["text"], activebackground=F["modra"], activeforeground="white")
+        self.menu.configure(bg=F["pozadie"], fg=F["text"], activebackground=F["modra"], activeforeground=F["na_akcente"])
         for box in (self.pole, self.menu_kluc, self.menu_format):
             roletka = box.tk.call("ttk::combobox::PopdownWindow", box)
             box.tk.call(f"{roletka}.f.l", "configure", "-font", "p_normal", "-background", F["pozadie"],
-                        "-foreground", F["text"], "-selectbackground", F["modra"], "-selectforeground", "white")
+                        "-foreground", F["text"], "-selectbackground", F["modra"], "-selectforeground", F["na_akcente"])
         self.prazdny_obrazok.put(F["obrazok"], to=(0, 0, OBRAZOK[0], OBRAZOK[1]))
         self.prepni_rezim(self.rezim.get(), len(self.vysledky) > 0)
         for i in range(len(self.vysledky)):
@@ -2058,7 +2061,7 @@ class Aplikacia(tk.Tk):
 
     def menu_pola(self, udalost):
         menu = tk.Menu(self, tearoff=False, font="p_maly", bg=F["pozadie"], fg=F["text"],
-                       activebackground=F["modra"], activeforeground="white")
+                       activebackground=F["modra"], activeforeground=F["na_akcente"])
         menu.add_command(label="Vložiť", command=lambda: (self.pole.event_generate("<<Paste>>")))
         menu.add_command(label="Vymazať pole", command=lambda: (self.pole.delete(0, "end"), self.napoveda()))
         menu.add_separator()
@@ -2122,7 +2125,7 @@ class Aplikacia(tk.Tk):
             uz = meno in albumy if v.get("album") else meno in pesnicky
             v["uz"] = uz
             if self.tabulka.exists(str(i)):
-                info = "✓ už máš" if uz else ("🎬 video  " + v["info"] if v.get("video") else v["info"])
+                info = "✓ už máš" if uz else ("VIDEO · " + v["info"] if v.get("video") else v["info"])
                 if v.get("album") and not uz and self.pohlad != "album":
                     info += "  ›"                              # album sa dá otvoriť
                 self.tabulka.set(str(i), "info", info)
@@ -3144,7 +3147,7 @@ class Aplikacia(tk.Tk):
         if v.get("uz"):
             info.append("✓ už máš")
         if v.get("video"):
-            info.append("🎬 hudobné video – môže znieť inak")
+            info.append("Hudobné video – môže znieť inak")
         self.b_detail_info.configure(text="  ·  ".join(info))
         self.b_detail_hraj.configure(text="■ Zastaviť" if self.hra == i else "▶ Vypočuť")
         if v.get("album") and self.pohlad != "album":
@@ -3359,7 +3362,7 @@ class Aplikacia(tk.Tk):
                         if not vysledky:
                             self.ukaz_prazdny("Nič som nenašiel.")
                         elif not self.v_procese:
-                            self.stav.configure(text=("♪ = pôvodná nahrávka z YouTube Music,  🎬 = hudobné video"
+                            self.stav.configure(text=("♪ = pôvodná nahrávka z YouTube Music,  VIDEO = hudobné video"
                                                       if z_music else "Výsledky z YouTube"), foreground=F["sivy"])
                     self.aktualizuj_tlacidla()
 
