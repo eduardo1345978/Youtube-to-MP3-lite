@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.7.0"
+VERZIA = "1.8.0"
 
 try:
     import yt_dlp
@@ -70,6 +70,10 @@ try:
     from PIL import Image, ImageTk
 except ImportError:
     Image = ImageTk = None
+try:
+    import tkinterdnd2                 # ťahanie odkazov z prehliadača do okna
+except ImportError:
+    tkinterdnd2 = None
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 BEZ_OKNA = 0x08000000 if os.name == "nt" else 0    # ffmpeg nebude blikať čiernym oknom
@@ -1008,6 +1012,105 @@ def oprav_subory(polozky, korenovy_priecinok, posta):
     posta.put(("oprava_hotova",))
 
 
+def nacitaj_text_piesne(nazov, dlzka, kolo, posta):
+    """Text pesničky z LRCLIB (zadarmo, bez registrácie). Časovaný text sa zvýrazňuje s hudbou."""
+    try:
+        interpret, skladba = interpret_a_skladba(cisty_nazov(nazov))
+        skladba = re.sub(r"\s*[\(\[].*?[\)\]]", "", skladba).strip()        # bez (feat. ...) a pod.
+        parametre = {"artist_name": interpret, "track_name": skladba}
+        if dlzka:
+            parametre["duration"] = int(dlzka)
+        from urllib.parse import urlencode
+        zaznam = None
+        try:
+            zaznam = json.loads(stiahni_text("https://lrclib.net/api/get?" + urlencode(parametre), timeout=10))
+        except Exception:
+            pass
+        if not zaznam or not (zaznam.get("syncedLyrics") or zaznam.get("plainLyrics")):
+            najdene = json.loads(stiahni_text("https://lrclib.net/api/search?" +
+                                              urlencode({"q": f"{interpret} {skladba}"}), timeout=10))
+            zaznam = next((z for z in najdene if z.get("syncedLyrics") or z.get("plainLyrics")), None)
+        if not zaznam:
+            posta.put(("text_piesne", kolo, nazov, [], False))
+            return
+        if zaznam.get("instrumental"):
+            posta.put(("text_piesne", kolo, nazov, [(None, "♪ inštrumentálna skladba")], False))
+            return
+        riadky = []
+        if zaznam.get("syncedLyrics"):
+            for r in zaznam["syncedLyrics"].splitlines():
+                m = re.match(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)", r)
+                if m:
+                    riadky.append((int(m.group(1)) * 60 + float(m.group(2)), m.group(3).strip()))
+            posta.put(("text_piesne", kolo, nazov, riadky, True))
+        else:
+            posta.put(("text_piesne", kolo, nazov, [(None, r) for r in zaznam["plainLyrics"].splitlines()], False))
+    except Exception:
+        log.info("Text pesničky sa nepodarilo načítať", exc_info=True)
+        posta.put(("text_piesne", kolo, nazov, [], False))
+
+
+def vyber_na_naplnenie(interpreti, limit_bajtov, mb_za_minutu, na_interpreta, uz_mame, posta):
+    """
+    Vyberie najlepšie pesničky zadaných interpretov, ktoré ešte nie sú na kľúči, a zamieša ich
+    tak, aby za sebou nešli dve od rovnakého interpreta. Zastaví sa pri limite miesta.
+    """
+    import random
+    from concurrent.futures import ThreadPoolExecutor
+    from difflib import SequenceMatcher
+
+    def piesne_od(meno):
+        try:
+            zaznamy = [e for e in ytm_hladaj(meno, "songs", na_interpreta * 2)
+                       if SequenceMatcher(None, _porovnaj(meno), _porovnaj((e.get("artists") or [""])[0])).ratio() >= 0.8]
+            polozky = [_polozka_z(e, False, True) for e in zaznamy]
+        except Exception:
+            polozky = []
+        if not polozky:                                         # záloha: bežný YouTube
+            try:
+                polozky = [_polozka_z(e, False, False) for e in _hladaj_raz(f"ytsearch{na_interpreta * 2}:{meno}",
+                                                                              na_interpreta * 2)]
+            except Exception:
+                polozky = []
+        vysledok, videne = [], set()
+        for v in polozky:
+            if not v or v.get("video"):
+                continue
+            kluc = _zaklad(cisty_nazov(v["nazov"]))
+            if kluc in videne or ciste_meno(cisty_nazov(v["nazov"])).lower() in uz_mame:
+                continue
+            dlzka = cas_na_sekundy(v["info"])
+            if dlzka and (dlzka < 60 or dlzka > 15 * 60):         # bez úryvkov a hodinových mixov
+                continue
+            videne.add(kluc)
+            vysledok.append(v)
+        return vysledok[:na_interpreta]
+
+    try:
+        with ThreadPoolExecutor(4) as vlakna:
+            zoznamy = [z for z in vlakna.map(piesne_od, interpreti) if z]
+        vybrane, spolu = [], 0
+        while any(zoznamy):
+            poradie = [z for z in zoznamy if z]
+            random.shuffle(poradie)                             # každé kolo iné poradie interpretov
+            if vybrane and len(poradie) > 1:
+                posledny = vybrane[-1]["nazov"].split(" - ")[0]
+                if poradie[0][0]["nazov"].split(" - ")[0] == posledny:
+                    poradie.append(poradie.pop(0))              # nie dve od toho istého za sebou
+            for z in poradie:
+                v = z.pop(0)
+                velkost_p = (cas_na_sekundy(v["info"]) or 230) / 60 * mb_za_minutu * 1024 * 1024
+                if spolu + velkost_p > limit_bajtov:
+                    zoznamy = []
+                    break
+                vybrane.append(v)
+                spolu += velkost_p
+        posta.put(("naplnenie", vybrane, spolu))
+    except Exception as chyba:
+        log.exception("Naplnenie kľúča zlyhalo")
+        posta.put(("chyba", f"Výber pesničiek sa nepodaril:\n{chyba}", getattr(posta, "cislo", 0)))
+
+
 class Zrusene(Exception):
     pass
 
@@ -1111,7 +1214,7 @@ def stiahni_polozku(uloha, posta, zrus):
             if je_album and volby["cislovanie"]:
                 meno = f"{i:02d} {meno}"     # 01, 02... aby hrali v poradí
             elif polozka.get("cislo") and volby["cislovanie"]:
-                meno = f"{polozka['cislo']:02d} {meno}"
+                meno = f"{polozka['cislo']:0{polozka.get('sirka_cisla', 2)}d} {meno}"
             if polozka.get("nahradit"):                       # oprava poškodeného súboru: rovnaké meno a miesto
                 stary = polozka["nahradit"]
                 novy = os.path.splitext(stary)[0] + "." + pripona
@@ -1440,6 +1543,7 @@ class Aplikacia(tk.Tk):
 
         self.postav_okno()
         self.nastav_skratky()
+        self.nastav_tahanie()
         self.nastav_pismo(self.zvacsenie)
         self.prefarbi()
         self.obnov_kluce()
@@ -1535,6 +1639,10 @@ class Aplikacia(tk.Tk):
         self.posuvnik_cas.bind("<ButtonRelease-1>", self.posun_ukazku)
         self.cas_napis = ttk.Label(self.prehravac_ram, text="0:00 / 0:00", style="Maly.TLabel")
         self.cas_napis.pack(side="left", padx=(12, 12))
+        tl_text = self.tk_prvok(tk.Label(self.prehravac_ram, text="Text", font="p_maly", cursor="hand2"),
+                                fg="modry_text")
+        tl_text.pack(side="left", padx=(0, 12))
+        tl_text.bind("<Button-1>", lambda e: self.prepni_text())
         zavriet = self.tk_prvok(tk.Label(self.prehravac_ram, text="✕", font="p_normal", cursor="hand2"), fg="sivy")
         zavriet.pack(side="left")
         zavriet.bind("<Button-1>", lambda e: self.zastav_ukazku())
@@ -1602,6 +1710,9 @@ class Aplikacia(tk.Tk):
         self.tl_kontrola = ttk.Label(self.riadok_kluca, text="🔍 Skontrolovať kľúč", style="Odkaz.TLabel",
                                      cursor="hand2")
         self.tl_kontrola.pack(side="right")
+        self.tl_napln = ttk.Label(self.riadok_kluca, text="🎲 Naplniť kľúč", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_napln.pack(side="right", padx=(0, 18))
+        self.tl_napln.bind("<Button-1>", lambda e: self.napln_kluc())
         self.tl_kontrola.bind("<Button-1>", lambda e: self.skontroluj())
         self.kontroluje = False
 
@@ -1619,6 +1730,8 @@ class Aplikacia(tk.Tk):
                                                cursor="hand2")
         vsetky.pack(side="right")
         vsetky.bind("<Button-1>", lambda e: self.vyber_vsetko(None))
+        self.tl_mix = ttk.Label(self.album_lista, text="🚗 Mix na cestu", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_mix.bind("<Button-1>", lambda e: self.mix_na_cestu())
         self.otvoreny_album = None
         self.pohlad = None                 # None = výsledky hľadania, "album", "interpret"
         self.zasobnik = []                 # predchádzajúce zoznamy (na tlačidlo Späť)
@@ -1654,6 +1767,9 @@ class Aplikacia(tk.Tk):
         self.menu.add_command(label="Otvoriť na YouTube", command=self.otvor_youtube)
         self.menu.add_command(label="Zobraziť interpreta",
                               command=lambda: self.otvor_interpreta(self.interpret(self.vysledky[self.menu_riadok])))
+        self.menu.add_command(label="🚗 Mix na cestu od tohto interpreta",
+                              command=lambda: (setattr(self, "po_nacitani_mix", True),
+                                               self.otvor_interpreta(self.interpret(self.vysledky[self.menu_riadok]))))
         self.menu.add_command(label="☆ Pridať/odobrať interpreta z obľúbených",
                               command=lambda: self.prepni_oblubeny(self.interpret(self.vysledky[self.menu_riadok]))
                               if self.interpret(self.vysledky[self.menu_riadok]) else None)
@@ -1724,6 +1840,42 @@ class Aplikacia(tk.Tk):
         b("<Return>", lambda e: self.v_zozname(e, lambda: self.prepni(self.aktivny)))
         b("<Left>", lambda e: self.v_zozname(e, lambda: self.skoc_v_ukazke(-10)))
         b("<Right>", lambda e: self.v_zozname(e, lambda: self.skoc_v_ukazke(+10)))
+
+    def nastav_tahanie(self):
+        """Odkaz z prehliadača (alebo súbor .url) sa dá pretiahnuť do okna."""
+        if tkinterdnd2 is None:
+            return
+        try:
+            tkinterdnd2.TkinterDnD._require(self)
+            for widget in (self, self.pole, self.tabulka):
+                widget.drop_target_register(tkinterdnd2.DND_TEXT, tkinterdnd2.DND_FILES)
+                widget.dnd_bind("<<Drop>>", self.pustene)
+        except Exception:
+            log.info("Ťahanie odkazov nie je dostupné", exc_info=True)
+
+    def pustene(self, udalost):
+        data = (udalost.data or "").strip()
+        odkaz = None
+        for kus in re.split(r"[\s{}]+", data):
+            if kus.lower().endswith(".url") and os.path.isfile(kus):      # odkaz uložený na ploche
+                try:
+                    obsah = open(kus, encoding="utf-8", errors="ignore").read()
+                    kus = (re.search(r"URL=(\S+)", obsah) or [None, ""])[1]
+                except OSError:
+                    continue
+            if "youtu" in kus.lower():
+                odkaz = kus
+                break
+        if not odkaz:
+            self.stav.configure(text="Sem sa dá pretiahnuť len odkaz z YouTube.", foreground=F["sivy"])
+            return udalost.action
+        if self.rezim.get() == "kluc":
+            self.prepni_rezim("pesnicky")
+        self.pole.delete(0, "end")
+        self.pole.insert(0, odkaz)
+        self.napoveda()
+        self.hladaj()
+        return udalost.action
 
     def pise_do_pola(self):
         return self.focus_get() in (self.pole,) or isinstance(self.focus_get(), (tk.Entry, ttk.Entry, ttk.Spinbox))
@@ -2094,9 +2246,26 @@ class Aplikacia(tk.Tk):
         self.pohlad, self.otvoreny_album = "album", album
         self._ukaz_listu(album["nazov"], "načítavam skladby…", spat_na)
         self.album_vsetky.pack(side="right")
+        self.tl_mix.pack_forget()
         self.zacni_hladat(f"Otváram album „{album['nazov']}“…")
         threading.Thread(target=nacitaj_skladby_albumu, args=(album, self.posta, self.cislo_hladania),
                          daemon=True).start()
+
+    def mix_na_cestu(self, pocet=20):
+        """Na stránke interpreta vyberie jeho top pesničky (nie albumy), ktoré ešte nemáš."""
+        if self.pohlad != "interpret":
+            return
+        vybrane = 0
+        for i, v in enumerate(self.vysledky):
+            if v.get("album") or v.get("uz"):
+                continue
+            if i not in self.vybrane:
+                self.prepni(str(i))
+            vybrane += 1
+            if vybrane >= pocet:
+                break
+        self.stav.configure(text=f"🚗 Vybraté: {kusov(vybrane, 'pesnička', 'pesničky', 'pesničiek')} – stlač Stiahnuť.",
+                            foreground=F["sivy"])
 
     def otvor_interpreta(self, meno):
         if not meno or self.rezim.get() == "kluc":
@@ -2108,6 +2277,7 @@ class Aplikacia(tk.Tk):
         self.pohlad, self.otvoreny_album = "interpret", None
         self._ukaz_listu(meno, "načítavam…", spat_na)
         self.album_vsetky.pack_forget()
+        self.tl_mix.pack(side="right")
         self.zacni_hladat(f"Načítavam interpreta {meno}…")
         threading.Thread(target=nacitaj_interpreta, args=(meno, self.posta, self.cislo_hladania),
                          daemon=True).start()
@@ -2139,8 +2309,10 @@ class Aplikacia(tk.Tk):
             self._ukaz_listu(stav["nadpis"], stav["popis"], spat_na)
             if self.pohlad == "album":
                 self.album_vsetky.pack(side="right")
+                self.tl_mix.pack_forget()
             else:
                 self.album_vsetky.pack_forget()
+                self.tl_mix.pack(side="right")
         self.aktualizuj_tlacidla()
 
     # =====================================================================
@@ -2236,6 +2408,7 @@ class Aplikacia(tk.Tk):
         self.tl_pauza.configure(text="❚❚")
         if not self.prehravac_ram.winfo_ismapped():
             self.prehravac_ram.pack(fill="x", side="bottom", pady=(0, 14), after=self.spodok)
+        self.nacitaj_text()                              # ak je otvorené okno s textom, načíta nový text
 
     def aktualna_pozicia(self):
         p = self.prehravac
@@ -2245,11 +2418,80 @@ class Aplikacia(tk.Tk):
             return p["zaciatok"]
         return p["zaciatok"] + max(pygame.mixer.music.get_pos(), 0) / 1000
 
+    # ----- okno s textom pesničky
+    def prepni_text(self):
+        okno = getattr(self, "text_okno", None)
+        if okno is not None and okno.winfo_exists():
+            okno.destroy()
+            self.text_okno = None
+            return
+        okno = self.text_okno = tk.Toplevel(self)
+        okno.title("Text pesničky")
+        okno.geometry(f"460x620+{self.winfo_rootx() + self.winfo_width() - 480}+{self.winfo_rooty() + 40}")
+        okno.configure(bg=F["pozadie"])
+        okno.transient(self)
+        self.text_nadpis = ttk.Label(okno, text="", style="Hrube.TLabel", wraplength=420)
+        self.text_nadpis.pack(anchor="w", padx=20, pady=(16, 8))
+        self.text_pole = tk.Text(okno, wrap="word", relief="flat", borderwidth=0, highlightthickness=0,
+                                 font="p_normal", bg=F["pozadie"], fg=F["sivy"], padx=20, pady=4, spacing1=4, spacing3=4,
+                                 cursor="arrow")
+        self.text_pole.pack(fill="both", expand=True)
+        self.text_pole.tag_configure("aktualny", foreground=F["text"], font="p_hrube")
+        ttk.Label(okno, text="Texty: lrclib.net", style="Maly.TLabel").pack(anchor="e", padx=20, pady=(4, 10))
+        okno.bind("<Escape>", lambda e: self.prepni_text())
+        tmavy_titulok(okno, self.tmavy)
+        self.text_riadky, self.text_aktualny = [], None
+        self.nacitaj_text()
+
+    def nacitaj_text(self):
+        """Načíta text k pesničke, ktorá práve hrá v ukážke."""
+        if not (getattr(self, "text_okno", None) and self.text_okno.winfo_exists()):
+            return
+        nazov = self.prehrava_nazov.cget("text") if self.prehravac else ""
+        self.text_kolo = getattr(self, "text_kolo", 0) + 1
+        self.text_nadpis.configure(text=nazov or "Pusti ukážku pesničky (▶).")
+        self.text_pole.configure(state="normal")
+        self.text_pole.delete("1.0", "end")
+        self.text_pole.insert("1.0", "Hľadám text…" if nazov else "")
+        self.text_pole.configure(state="disabled")
+        if nazov:
+            threading.Thread(target=nacitaj_text_piesne, args=(nazov, self.prehravac["dlzka"], self.text_kolo,
+                                                               self.posta), daemon=True).start()
+
+    def ukaz_text(self, riadky, casovany):
+        self.text_riadky = riadky if casovany else []
+        self.text_aktualny = None
+        self.text_pole.configure(state="normal")
+        self.text_pole.delete("1.0", "end")
+        if not riadky:
+            self.text_pole.insert("1.0", "Text k tejto pesničke som nenašiel.")
+        for _, r in riadky:
+            self.text_pole.insert("end", (r or "♪") + "\n")
+        self.text_pole.configure(state="disabled")
+
+    def posun_text(self, pozicia):
+        """Zvýrazní riadok, ktorý sa práve spieva."""
+        if not getattr(self, "text_riadky", None) or not (getattr(self, "text_okno", None)
+                                                          and self.text_okno.winfo_exists()):
+            return
+        index = None
+        for k, (t, _) in enumerate(self.text_riadky):
+            if t is not None and t <= pozicia + 0.3:
+                index = k
+        if index == self.text_aktualny:
+            return
+        self.text_aktualny = index
+        self.text_pole.tag_remove("aktualny", "1.0", "end")
+        if index is not None:
+            self.text_pole.tag_add("aktualny", f"{index + 1}.0", f"{index + 1}.end")
+            self.text_pole.see(f"{min(index + 6, len(self.text_riadky))}.0")
+
     def tik_prehravaca(self):
         """Každú štvrťsekundu posunie posuvník a čas."""
         p = self.prehravac
         if p:
             pozicia = min(self.aktualna_pozicia(), p["dlzka"])
+            self.posun_text(pozicia)
             if not self.tahame:
                 self.posuvnik_cas.set(pozicia)
             self.cas_napis.configure(text=f"{cas(pozicia) or '0:00'} / {cas(p['dlzka'])}")
@@ -2327,12 +2569,22 @@ class Aplikacia(tk.Tk):
             log.exception("Hľadanie USB kľúčov zlyhalo")
             self.kluce = []
         hodnoty = [f"{nazov}  ({koren[:2]})" for koren, nazov in self.kluce]
+        ulozeny = self.nastavenia.get("ciel") or {}
+        if not hasattr(self, "vlastny_priecinok") and ulozeny.get("typ") == "priecinok" \
+                and os.path.isdir(ulozeny.get("cesta", "")):
+            self.vlastny_priecinok = ulozeny["cesta"]           # naposledy vybraný priečinok
         vlastny = getattr(self, "vlastny_priecinok", None)
         if vlastny:
             hodnoty.append(vlastny)
         self.menu_kluc.configure(values=hodnoty + [self.INY])
         if self.kluc.get() not in hodnoty:
-            self.kluc.set(hodnoty[0] if hodnoty else "Zastrč USB kľúč")
+            # zapamätaný cieľ má prednosť: kľúč s rovnakým menom (písmeno sa môže zmeniť) alebo priečinok
+            zapamatany = None
+            if ulozeny.get("typ") == "usb":
+                zapamatany = next((h for (k, n), h in zip(self.kluce, hodnoty) if n == ulozeny.get("nazov")), None)
+            elif ulozeny.get("typ") == "priecinok" and vlastny in hodnoty:
+                zapamatany = vlastny
+            self.kluc.set(zapamatany or (hodnoty[0] if hodnoty else "Zastrč USB kľúč"))
         if self.vybrany_usb():
             self.tl_odober.pack(side="right")
         else:
@@ -2364,6 +2616,13 @@ class Aplikacia(tk.Tk):
                 self.kluc.set(self.vlastny_priecinok)
             else:
                 self.kluc.set("")
+        if _udalost is not None:                                # vybral to človek -> zapamätáme si to
+            usb = self.vybrany_usb()
+            if usb:
+                self.nastavenia["ciel"] = {"typ": "usb", "nazov": usb[1]}
+            elif self.ciel():
+                self.nastavenia["ciel"] = {"typ": "priecinok", "cesta": self.ciel()}
+            uloz_nastavenia(self.nastavenia)
         self.menu_kluc.selection_clear()
         self.uz_mame = co_uz_mame(self.ciel())
         if self.rezim.get() == "kluc":
@@ -2399,6 +2658,99 @@ class Aplikacia(tk.Tk):
         index = [f[0] for f in FORMATY].index(self.format.get())
         pesniciek = int(volne / (FORMATY[index][4] * 3.8 * 1024 * 1024))   # priemerná pesnička ~3,8 min
         self.miesto.configure(text=f"Voľné {velkost(volne)}  ·  ešte asi {pesniciek} pesničiek")
+
+    # ----- naplniť kľúč
+    def napln_kluc(self):
+        if not self.ciel():
+            messagebox.showwarning(NAZOV, "Zastrč USB kľúč alebo vyber priečinok.")
+            return
+        okno = tk.Toplevel(self)
+        okno.title("Naplniť kľúč")
+        okno.configure(bg=F["pozadie"])
+        okno.transient(self)
+        okno.resizable(False, False)
+        ram = ttk.Frame(okno, padding=(24, 20))
+        ram.pack(fill="both", expand=True)
+        volne = self.volne_miesto() or 0
+        ttk.Label(ram, text="Naplniť kľúč hudbou", style="Hrube.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(ram, text=f"Voľné miesto: {velkost(volne)}. Pesničky sa zamiešajú, aby v aute "
+                            "nehral jeden interpret za druhým.", style="Maly.TLabel", wraplength=420,
+                  justify="left").grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 14))
+        ttk.Label(ram, text="Interpreti (oddeľ čiarkou)").grid(row=2, column=0, columnspan=2, sticky="w")
+        interpreti = tk.StringVar(value=", ".join(self.nastavenia.get("oblubeni", [])))
+        pole = ttk.Entry(ram, textvariable=interpreti, font="p_normal", width=46)
+        pole.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 12))
+        ttk.Label(ram, text="Koľko miesta zaplniť (GB)").grid(row=4, column=0, sticky="w")
+        gb = tk.DoubleVar(value=round(min(2.0, max(0.5, volne / 1024 ** 3 * 0.9)), 1))
+        ttk.Spinbox(ram, from_=0.1, to=max(0.5, round(volne / 1024 ** 3, 1)), increment=0.5, textvariable=gb,
+                    width=7, font="p_maly").grid(row=4, column=1, sticky="e")
+        ttk.Label(ram, text="Najviac pesničiek od jedného interpreta").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        na_jedneho = tk.IntVar(value=20)
+        ttk.Spinbox(ram, from_=5, to=50, increment=5, textvariable=na_jedneho, width=7,
+                    font="p_maly").grid(row=5, column=1, sticky="e", pady=(8, 0))
+        stav = ttk.Label(ram, text="", style="Maly.TLabel")
+        stav.grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 0))
+
+        def spusti():
+            mena = [m.strip() for m in interpreti.get().split(",") if m.strip()]
+            try:
+                limit = float(gb.get()) * 1024 ** 3
+                pocet = max(1, min(50, int(na_jedneho.get())))
+            except (tk.TclError, ValueError):
+                stav.configure(text="Skontroluj čísla.", foreground=F["cerveny_text"])
+                return
+            if not mena:
+                stav.configure(text="Napíš aspoň jedného interpreta.", foreground=F["cerveny_text"])
+                return
+            if limit > volne:
+                stav.configure(text="Toľko miesta na kľúči nie je.", foreground=F["cerveny_text"])
+                return
+            index = [f[0] for f in FORMATY].index(self.format.get())
+            stav.configure(text="Vyberám pesničky…", foreground=F["sivy"])
+            tlacidlo.state(["disabled"])
+            self.okno_naplnenia = okno
+            threading.Thread(target=vyber_na_naplnenie,
+                             args=(mena, limit, FORMATY[index][4], pocet, set(self.uz_mame[0]), self.posta),
+                             daemon=True).start()
+        tlacidlo = ttk.Button(ram, text="Vybrať pesničky", style="Hlavne.TButton", command=spusti)
+        tlacidlo.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(16, 0))
+        okno.bind("<Escape>", lambda e: okno.destroy())
+        tmavy_titulok(okno, self.tmavy)
+        pole.focus()
+
+    def stiahni_mix(self, polozky, spolu):
+        ciel = self.ciel()
+        okno = getattr(self, "okno_naplnenia", None)
+        if okno is not None and okno.winfo_exists():
+            okno.destroy()
+        if not polozky:
+            messagebox.showinfo(NAZOV, "Nenašiel som žiadne nové pesničky (možno ich už všetky máš).")
+            return
+        interpretov = len({p["nazov"].split(" - ")[0] for p in polozky})
+        if not messagebox.askyesno(NAZOV, f"Vybral som {kusov(len(polozky), 'pesničku', 'pesničky', 'pesničiek')} "
+                                          f"od {kusov(interpretov, 'interpreta', 'interpretov', 'interpretov')} "
+                                          f"(asi {velkost(spolu)}).\n\nUložia sa do priečinka „Mix na cestu“ "
+                                          "v zamiešanom poradí. Stiahnuť?"):
+            return
+        # číslovanie pokračuje za tým, čo už v priečinku Mix je (001, 002, …)
+        mix = os.path.join(ciel, "Mix na cestu")
+        uz = [int(m.group(1)) for f in (os.listdir(mix) if os.path.isdir(mix) else [])
+              for m in [re.match(r"^(\d{3}) ", f)] if m]
+        zaciatok = max(uz, default=0)
+        index_formatu = [f[0] for f in FORMATY].index(self.format.get())
+        if not self.v_procese:
+            self.vysledok_fronty = {"subory": 0, "chyby": []}
+        for k, p in enumerate(polozky, start=zaciatok + 1):
+            p = dict(p, album_nazov="Mix na cestu", cislo=k, sirka_cisla=3)
+            self.dalsie_id += 1
+            self.fronta.put({"id": self.dalsie_id, "polozka": p, "ciel": ciel, "format": index_formatu,
+                             "volby": dict(self.volby, cislovanie=True)})
+            self.fronta_zoznam.append({"id": self.dalsie_id, "nazov": p["nazov"], "stav": "čaká", "farba": "sivy"})
+            self.v_procese += 1
+        self.tl_zrus.pack(side="left", padx=(12, 0))
+        self.ukaz_frontu()
+        self.obnov_bocny()
+        self.aktualizuj_tlacidla()
 
     # ----- kontrola a oprava kľúča
     def skontroluj(self):
@@ -3065,6 +3417,15 @@ class Aplikacia(tk.Tk):
                         self.stav.configure(text="🛠 " + ", ".join(casti) + ".",
                                             foreground=F["cerveny_text"] if zle else F["zelena"])
 
+                elif druh == "naplnenie":
+                    self.stiahni_mix(sprava[1], sprava[2])
+
+                elif druh == "text_piesne":
+                    _, kolo, nazov, riadky, casovany = sprava
+                    if kolo == getattr(self, "text_kolo", 0) and getattr(self, "text_okno", None) \
+                            and self.text_okno.winfo_exists():
+                        self.ukaz_text(riadky, casovany)
+
                 elif druh == "pocet_skladieb":
                     _, kolo, i, pocet = sprava
                     if kolo == self.kolo and i < len(self.vysledky) and self.pohlad != "album":
@@ -3090,6 +3451,9 @@ class Aplikacia(tk.Tk):
                         kusov(piesni, "pesnička", "pesničky", "pesničiek") if piesni else "") if x))
                     if not polozky:
                         self.ukaz_prazdny("Nič som nenašiel.")
+                    elif getattr(self, "po_nacitani_mix", False):
+                        self.mix_na_cestu()
+                    self.po_nacitani_mix = False
                     self.aktualizuj_tlacidla()
 
                 elif druh == "skladby_albumu":

@@ -24,6 +24,7 @@ python -m PyInstaller --noconfirm --clean --windowed --onedir --noupx ^
   --collect-all yt_dlp_ejs ^
   --collect-all imageio_ffmpeg ^
   --collect-all pygame ^
+  --collect-all tkinterdnd2 ^
   youtube_na_mp3.pyw
 if errorlevel 1 ( echo Balenie zlyhalo. & pause & exit /b )
 

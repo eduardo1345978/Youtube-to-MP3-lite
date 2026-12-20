@@ -25,6 +25,11 @@ Veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
 - **Fronta** – kým sa sťahuje, dá sa hľadať ďalej. Sťahovanie sa dá kedykoľvek zrušiť.
 - **Záložka Na kľúči** – čo už na kľúči je, vypočutie aj mazanie. Pri výsledkoch hľadania je napísané **„✓ už máš“**.
 - **Voľné miesto** a odhad, koľko pesničiek sa ešte zmestí.
+- **Naplniť kľúč** – zadáš veľkosť (napr. 2 GB) a interpretov; vyberie ich najlepšie pesničky, ktoré ešte nemáš,
+  a zamieša ich, aby v aute nehral jeden interpret za druhým.
+- **Mix na cestu** – na stránke interpreta jedným klikom vyberie jeho top 20 pesničiek.
+- **Texty pesničiek** pri ukážke (lrclib.net), časovaný text sa zvýrazňuje s hudbou.
+- **Ťahanie odkazu** z prehliadača rovno do okna; program si pamätá posledný kľúč alebo priečinok.
 - **Kontrola kľúča** – nájde poškodené a neúplné súbory, prázdne súbory a pesničky bez obalu či názvu.
   **Opraviť problémy** doplní obal a značky podľa YouTube Music a poškodené súbory stiahne znova.
 - **USB kľúč sa nájde sám**, dá sa aj bezpečne odobrať priamo z programu.
