@@ -40,7 +40,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.3.0"
+VERZIA = "1.4.0"
 
 try:
     import yt_dlp
@@ -91,6 +91,7 @@ PREDVOLBY = {
     "aktualizacie": True,   # pri štarte skontrolovať novú verziu na GitHube
     "ciste_nazvy": True,    # odstrániť "(Official Video)" a pod., zapísať interpreta a názov zvlášť
     "obal": True,           # vložiť obal (obrázok) do MP3/M4A/FLAC
+    "youtube_music": True,  # hľadať pôvodné nahrávky v YouTube Music (nie hudobné videá)
 }
 
 SKRATKY = [
@@ -406,27 +407,41 @@ def nahlad_z(e):
     return obrazky[-1]["url"] if obrazky else None
 
 
-def vyhladaj(hladane, albumy, pocet, posta):
+def _hladaj_raz(adresa, pocet):
+    n = zakladne_nastavenia()
+    n["extract_flat"] = "in_playlist"           # len zoznam, nič nesťahujeme
+    n["playlistend"] = pocet
+    with yt_dlp.YoutubeDL(n) as ydl:
+        return [e for e in (ydl.extract_info(adresa, download=False).get("entries") or []) if e]
+
+
+def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True):
+    """
+    YouTube Music (#songs / #albums) vracia pôvodné albumové nahrávky – bez úvodov a scénok
+    z hudobných videí. Keď nič nenájde (alebo je vypnuté), hľadá sa na bežnom YouTube.
+    """
     try:
-        n = zakladne_nastavenia()
-        n["extract_flat"] = "in_playlist"       # len zoznam, nič nesťahujeme
-        n["playlistend"] = pocet
-        if albumy:
-            # rovnaký odkaz ako na YouTube s filtrom "Playlisty"
-            adresa = (f"https://www.youtube.com/results?search_query={quote_plus(hladane)}"
-                      "&sp=EgIQAw%253D%253D")
-        else:
-            adresa = f"ytsearch{pocet}:{hladane}"
-        with yt_dlp.YoutubeDL(n) as ydl:
-            info = ydl.extract_info(adresa, download=False)
+        q = quote_plus(hladane)
+        zaznamy, z_music = [], False
+        if youtube_music:
+            try:
+                zaznamy = _hladaj_raz(f"https://music.youtube.com/search?q={q}#{'albums' if albumy else 'songs'}", pocet)
+                z_music = bool(zaznamy)
+            except Exception:
+                log.info("YouTube Music hľadanie zlyhalo, skúšam bežný YouTube", exc_info=True)
+        if not zaznamy:
+            # bežný YouTube; pri albumoch filter "Playlisty"
+            adresa = (f"https://www.youtube.com/results?search_query={q}&sp=EgIQAw%253D%253D" if albumy
+                      else f"ytsearch{pocet}:{hladane}")
+            zaznamy = _hladaj_raz(adresa, pocet)
 
         vysledky = []
-        for e in info.get("entries") or []:
-            if not e:
-                continue
+        for e in zaznamy:
             if albumy:
                 odkaz = e.get("url") or ""
-                if "list=" not in odkaz:
+                if not z_music and "list=" not in odkaz:
+                    continue
+                if not odkaz:
                     continue
                 pocet_skladieb = e.get("playlist_count")
                 info_text = f"{pocet_skladieb} skladieb" if pocet_skladieb else "album"
@@ -435,17 +450,27 @@ def vyhladaj(hladane, albumy, pocet, posta):
                     continue
                 odkaz = f"https://www.youtube.com/watch?v={e['id']}"
                 info_text = cas(e.get("duration"))
+            kanal = e.get("channel") or e.get("uploader") or ", ".join(e.get("artists") or []) or ""
+            nazov = e.get("title") or "?"
+            interpreti = ", ".join(e.get("artists") or []) or e.get("artist")
+            if z_music and not albumy and interpreti and " - " not in nazov:
+                nazov = f"{interpreti} - {nazov}"            # YouTube Music dáva len názov skladby
             vysledky.append({
-                "nazov": e.get("title") or "?",
-                "kanal": e.get("channel") or e.get("uploader") or "",
+                "nazov": nazov,
+                "kanal": kanal,
                 "info": info_text,
                 "odkaz": odkaz,
                 "album": albumy,
                 "obrazok": nahlad_z(e),
                 "pozretia": e.get("view_count"),
+                # z bežného YouTube: upozorníme, keď to vyzerá na hudobné video
+                "video": (not z_music and not albumy and
+                          bool(re.search(r"official (music )?video|music video|videoklip|\(video\)|\[video\]",
+                                         e.get("title") or "", re.I))),
             })
-        log.info("Hľadanie %r (%s): %d výsledkov", hladane, "albumy" if albumy else "pesničky", len(vysledky))
-        posta.put(("vysledky", hladane, vysledky))
+        log.info("Hľadanie %r (%s, %s): %d výsledkov", hladane, "albumy" if albumy else "pesničky",
+                 "YouTube Music" if z_music else "YouTube", len(vysledky))
+        posta.put(("vysledky", hladane, vysledky, z_music))
     except Exception as chyba:
         log.exception("Vyhľadávanie %r zlyhalo", hladane)
         posta.put(("chyba", f"Vyhľadávanie nefunguje:\n{chyba}"))
@@ -636,6 +661,9 @@ def stiahni_polozku(uloha, posta, zrus):
             if not os.path.exists(subor):
                 continue
             nazov = p.get("title", "pesnicka")
+            interpreti = p.get("artist") or ", ".join(p.get("artists") or [])
+            if interpreti and " - " not in nazov and not je_album:
+                nazov = f"{interpreti} - {nazov}"           # pesnička z YouTube Music: doplníme interpreta
             if volby.get("ciste_nazvy", True):
                 nazov = cisty_nazov(nazov)
             try:
@@ -1416,7 +1444,8 @@ class Aplikacia(tk.Tk):
             uz = meno in albumy if v.get("album") else meno in pesnicky
             v["uz"] = uz
             if self.tabulka.exists(str(i)):
-                self.tabulka.set(str(i), "info", "✓ už máš" if uz else v["info"])
+                info = "✓ už máš" if uz else ("🎬 video  " + v["info"] if v.get("video") else v["info"])
+                self.tabulka.set(str(i), "info", info)
                 self.oznac_riadok(i)
 
     def klik_v_zozname(self, udalost):
@@ -1463,7 +1492,7 @@ class Aplikacia(tk.Tk):
         if i in self.vybrane:
             pismo = F["cerveny_text"] if kluc else F["modry_text"]
             pozadie = F["riadok_zmazat"] if kluc else F["riadok_vybrany"]
-        elif i < len(self.vysledky) and self.vysledky[i].get("uz"):
+        elif i < len(self.vysledky) and (self.vysledky[i].get("uz") or self.vysledky[i].get("video")):
             pismo = F["sivy"]
         if self.hra == i:
             pismo = F["zelena"]
@@ -1516,7 +1545,8 @@ class Aplikacia(tk.Tk):
             return
         self.zacni_hladat(f"Hľadám „{text}“…")
         threading.Thread(target=vyhladaj, args=(text, self.rezim.get() == "albumy", int(self.volby["pocet"]),
-                                                self.posta), daemon=True).start()
+                                                self.posta, self.volby.get("youtube_music", True)),
+                         daemon=True).start()
 
     def zacni_hladat(self, text):
         self.hlada = True
@@ -2001,6 +2031,8 @@ class Aplikacia(tk.Tk):
             info.append(pocet_pozreti(v["pozretia"]))
         if v.get("uz"):
             info.append("✓ už máš")
+        if v.get("video"):
+            info.append("🎬 hudobné video – môže znieť inak")
         self.b_detail_info.configure(text="  ·  ".join(info))
         self.b_detail_hraj.configure(text="■ Zastaviť" if self.hra == i else "▶ Vypočuť")
         interpret = self.interpret(v)
@@ -2184,13 +2216,18 @@ class Aplikacia(tk.Tk):
 
                 if druh == "vysledky":
                     self.hlada = False
-                    _, hladane, vysledky = sprava
+                    _, hladane, vysledky, z_music = sprava
                     if self.rezim.get() != "kluc":
                         self.pridaj_do_historie(hladane)
                         self.vysledky = vysledky
                         self.ukaz_vysledky()
                         if not vysledky:
                             self.ukaz_prazdny("Nič som nenašiel.")
+                        elif z_music:
+                            self.stav.configure(text="♪ Pôvodné nahrávky z YouTube Music", foreground=F["sivy"])
+                        elif self.volby.get("youtube_music", True):
+                            self.stav.configure(text="YouTube Music nič nenašiel – výsledky z bežného YouTube",
+                                                foreground=F["sivy"])
                     self.aktualizuj_tlacidla()
 
                 elif druh == "odkaz":
@@ -2310,7 +2347,7 @@ class RozsireneOkno(tk.Toplevel):
         super().__init__(app)
         self.app = app
         self.title(f"{NAZOV} – rozšírený režim")
-        self.geometry("800x800")
+        self.geometry("800x880")
         self.minsize(620, 560)
         self.transient(app)
         self.tk_prvky = []
@@ -2333,6 +2370,7 @@ class RozsireneOkno(tk.Toplevel):
         self.p_aktualizacie = tk.BooleanVar(value=v.get("aktualizacie", True))
         self.p_ciste = tk.BooleanVar(value=v.get("ciste_nazvy", True))
         self.p_obal = tk.BooleanVar(value=v.get("obal", True))
+        self.p_music = tk.BooleanVar(value=v.get("youtube_music", True))
 
         mriezka = ttk.Frame(obsah)
         mriezka.pack(fill="x")
@@ -2351,6 +2389,9 @@ class RozsireneOkno(tk.Toplevel):
         r += 1
         ttk.Checkbutton(mriezka, text="Číslovať skladby v albumoch (01, 02…)", variable=self.p_cislovanie).grid(
             row=r, column=0, columnspan=2, sticky="w", pady=3)
+        r += 1
+        ttk.Checkbutton(mriezka, text="Hľadať pôvodné nahrávky v YouTube Music (nie hudobné videá)",
+                        variable=self.p_music).grid(row=r, column=0, columnspan=2, sticky="w", pady=3)
         r += 1
         ttk.Checkbutton(mriezka, text="Čisté názvy – bez „(Official Video)“, interpret a skladba zvlášť",
                         variable=self.p_ciste).grid(row=r, column=0, columnspan=2, sticky="w", pady=3)
@@ -2457,7 +2498,7 @@ class RozsireneOkno(tk.Toplevel):
             "hlasitost": self.p_hlasitost.get(), "lufs": lufs, "priecinok": priecinok,
             "diakritika": self.p_diakritika.get(), "cislovanie": self.p_cislovanie.get(), "pocet": pocet,
             "aktualizacie": self.p_aktualizacie.get(),
-            "ciste_nazvy": self.p_ciste.get(), "obal": self.p_obal.get(),
+            "ciste_nazvy": self.p_ciste.get(), "obal": self.p_obal.get(), "youtube_music": self.p_music.get(),
         })
         self.p_lufs.set(lufs)
         self.p_pocet.set(pocet)
@@ -2472,7 +2513,7 @@ class RozsireneOkno(tk.Toplevel):
                                (self.p_priecinok, "priecinok"), (self.p_diakritika, "diakritika"),
                                (self.p_cislovanie, "cislovanie"), (self.p_pocet, "pocet"),
                                (self.p_aktualizacie, "aktualizacie"), (self.p_ciste, "ciste_nazvy"),
-                               (self.p_obal, "obal")):
+                               (self.p_obal, "obal"), (self.p_music, "youtube_music")):
             premenna.set(PREDVOLBY[kluc])
         self.uloz()
 

@@ -11,6 +11,9 @@ Veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
 ## Čo vie
 
 - **Hľadanie pesničiek aj celých albumov** – alebo stačí vložiť odkaz z YouTube (aj bez `https://`).
+- **Pôvodné nahrávky, nie hudobné videá** – hľadá sa v YouTube Music (sekcie Songs a Albums),
+  takže pesnička znie ako na albume, bez úvodov a scénok z videoklipov. Keď tam nič nie je,
+  použije sa bežný YouTube a hudobné videá sú označené 🎬.
 - **Ukážka priamo v programe** – pauza, posúvanie, ← → o 10 sekúnd.
 - **Formáty pre auto** – MP3, MP3 320 kbps, M4A, FLAC, WAV.
 - **Rovnaká hlasitosť** všetkých pesničiek (ffmpeg `loudnorm`, −14 LUFS), netreba stále krútiť hlasitosťou.
