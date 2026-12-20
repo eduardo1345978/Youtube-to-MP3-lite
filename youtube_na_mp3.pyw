@@ -40,7 +40,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.2.0"
+VERZIA = "1.3.0"
 
 try:
     import yt_dlp
@@ -89,6 +89,8 @@ PREDVOLBY = {
     "cislovanie": True,     # 01, 02... pred skladbami albumu
     "pocet": 20,            # počet výsledkov vyhľadávania
     "aktualizacie": True,   # pri štarte skontrolovať novú verziu na GitHube
+    "ciste_nazvy": True,    # odstrániť "(Official Video)" a pod., zapísať interpreta a názov zvlášť
+    "obal": True,           # vložiť obal (obrázok) do MP3/M4A/FLAC
 }
 
 SKRATKY = [
@@ -230,6 +232,107 @@ def ciste_meno(text, bez_diakritiky=True, max_dlzka=60):
         text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", text)
     text = " ".join(text.split())
     return text[:max_dlzka].strip(" .") or "pesnicka"
+
+
+# Doplnky v názvoch videí, ktoré do auta nepatria: (Official Video), [HD], (Lyrics)...
+_SMETIE = (r"official|video|audio|lyrics?|lyric video|visuali[sz]er|music video|clip|videoclip|"
+           r"hd|hq|4k|1080p|720p|remaster(?:ed)?(?: \d{4})?|full album|explicit|clean|"
+           r"oficiálny|oficialny|videoklip|klip|text|s textom")
+
+
+def cisty_nazov(nazov):
+    """
+    'Aphex Twin - Avril 14th (Official Video) [HD]' -> 'Aphex Twin - Avril 14th'
+    Zátvorky s inými slovami ostanú: '(Pappy Mix)', '(feat. X)', '(Live)'.
+    """
+    def smetie(m):
+        vnutro = m.group(1).lower()
+        slova = re.split(r"[\s/|,&+-]+", vnutro)
+        zvysok = [w for w in slova if w and not re.fullmatch(_SMETIE, w) and w not in ("the", "in", "music")]
+        return "" if not zvysok or re.fullmatch(rf"(?:{_SMETIE})(?:\s+(?:{_SMETIE}))*", vnutro.strip()) else m.group(0)
+    nazov = re.sub(r"\s*[\(\[]([^\)\]]*)[\)\]]", smetie, nazov)
+    nazov = re.sub(r"\s*\|.*$", "", nazov)                     # 'Pesnička | Kanál TV' -> 'Pesnička'
+    nazov = re.sub(r"\s*\b(?:official\s+)?(?:music\s+)?video\s*$", "", nazov, flags=re.I)
+    nazov = re.sub(r"\s+", " ", nazov).strip(" -–—_")
+    return nazov or "pesnicka"
+
+
+def interpret_a_skladba(nazov, kanal=""):
+    """'Aphex Twin - Avril 14th' -> ('Aphex Twin', 'Avril 14th'). Bez pomlčky: interpret = kanál."""
+    for oddelovac in (" - ", " – ", " — ", " ~ "):
+        if oddelovac in nazov:
+            a, b = nazov.split(oddelovac, 1)
+            return a.strip(), b.strip()
+    kanal = re.sub(r"\s*(- Topic|VEVO|Official)\s*$", "", kanal or "", flags=re.I).strip()
+    return kanal, nazov
+
+
+def priprav_obal(cesta_obrazka):
+    """Obrázok -> štvorec 500×500, obyčajný (baseline) JPEG – ten zvládnu aj staršie autorádiá."""
+    if Image is None or not cesta_obrazka:
+        return None
+    obr = Image.open(cesta_obrazka).convert("RGB")
+    s, v = obr.size
+    strana = min(s, v)                                          # orežeme na štvorec zo stredu
+    obr = obr.crop(((s - strana) // 2, (v - strana) // 2, (s + strana) // 2, (v + strana) // 2))
+    obr = obr.resize((500, 500), Image.LANCZOS)
+    vystup = BytesIO()
+    obr.save(vystup, "JPEG", quality=85, progressive=False, optimize=False)
+    return vystup.getvalue()
+
+
+def zapis_znacky(subor, pripona, interpret, skladba, album=None, cislo=None, obal=None):
+    """Zapíše interpreta, názov, album, číslo skladby a obal priamo do súboru (mutagen)."""
+    import mutagen
+    if pripona == "mp3":
+        from mutagen.id3 import ID3, TIT2, TPE1, TALB, TRCK, APIC, ID3NoHeaderError
+        try:
+            z = ID3(subor)
+        except ID3NoHeaderError:
+            z = ID3()
+        z.delall("APIC")
+        z.add(TIT2(encoding=3, text=skladba))
+        if interpret:
+            z.add(TPE1(encoding=3, text=interpret))
+        if album:
+            z.add(TALB(encoding=3, text=album))
+        if cislo:
+            z.add(TRCK(encoding=3, text=str(cislo)))
+        if obal:
+            z.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=obal))
+        z.save(subor, v2_version=3)                             # ID3v2.3 – číta ho takmer každé rádio
+    elif pripona == "m4a":
+        from mutagen.mp4 import MP4, MP4Cover
+        z = MP4(subor)
+        z["\xa9nam"] = [skladba]
+        if interpret:
+            z["\xa9ART"] = [interpret]
+        if album:
+            z["\xa9alb"] = [album]
+        if cislo:
+            z["trkn"] = [(cislo, 0)]
+        if obal:
+            z["covr"] = [MP4Cover(obal, imageformat=MP4Cover.FORMAT_JPEG)]
+        z.save()
+    elif pripona == "flac":
+        from mutagen.flac import FLAC, Picture
+        z = FLAC(subor)
+        z["title"] = skladba
+        if interpret:
+            z["artist"] = interpret
+        if album:
+            z["album"] = album
+        if cislo:
+            z["tracknumber"] = str(cislo)
+        if obal:
+            z.clear_pictures()
+            obrazok = Picture()
+            obrazok.type, obrazok.mime, obrazok.width, obrazok.height, obrazok.depth = 3, "image/jpeg", 500, 500, 24
+            obrazok.data = obal
+            z.add_picture(obrazok)
+        z.save()
+    # WAV značky ani obal nepodporuje – názov je len v mene súboru
+    return mutagen
 
 
 def porovnavacie_meno(meno):
@@ -501,6 +604,8 @@ def stiahni_polozku(uloha, posta, zrus):
         "progress_hooks": [pri_stahovani],
         "ignoreerrors": True,                   # keď jedna pesnička albumu zlyhá, ide sa ďalej
     })
+    if volby.get("obal", True) and kodek != "wav":
+        n["writethumbnail"] = True              # obrázok sa uloží vedľa ako ID.webp / ID.jpg
     if volby["hlasitost"]:
         # loudnorm zjednotí hlasitosť; vnútorne prevzorkuje zvuk, preto vraciame 44100 Hz
         n["postprocessor_args"] = {"extractaudio": ["-af", f"loudnorm=I={volby['lufs']}:TP=-1.5:LRA=11",
@@ -525,11 +630,25 @@ def stiahni_polozku(uloha, posta, zrus):
 
         ulozene = 0
         pesnicky = [e for e in (info.get("entries") or [info]) if e]
+        nazov_albumu = cisty_nazov(info.get("title", "")) if je_album else None
         for i, p in enumerate(pesnicky, start=1):
             subor = os.path.join(docasny, f"{p['id']}.{pripona}")
             if not os.path.exists(subor):
                 continue
-            meno = ciste_meno(p.get("title", "pesnicka"), volby["diakritika"])
+            nazov = p.get("title", "pesnicka")
+            if volby.get("ciste_nazvy", True):
+                nazov = cisty_nazov(nazov)
+            try:
+                interpret, skladba = interpret_a_skladba(nazov, p.get("artist") or p.get("channel") or p.get("uploader"))
+                obrazok = next((os.path.join(docasny, f) for f in os.listdir(docasny)
+                                if f.startswith(p["id"] + ".") and f.rsplit(".", 1)[-1].lower() in ("webp", "jpg", "jpeg", "png")),
+                               None)
+                obal = priprav_obal(obrazok) if volby.get("obal", True) else None
+                if volby.get("ciste_nazvy", True) or obal:
+                    zapis_znacky(subor, pripona, interpret, skladba, nazov_albumu, i if je_album else None, obal)
+            except Exception:
+                log.warning("Značky/obal pre %s sa nepodarilo zapísať", nazov, exc_info=True)
+            meno = ciste_meno(nazov, volby["diakritika"])
             if je_album and volby["cislovanie"]:
                 meno = f"{i:02d} {meno}"     # 01, 02... aby hrali v poradí
             shutil.move(subor, volne_meno(ciel, meno, pripona))
@@ -1292,7 +1411,8 @@ class Aplikacia(tk.Tk):
         """Pri pesničkách/albumoch, ktoré už sú na kľúči, napíše „už máš“."""
         pesnicky, albumy = self.uz_mame
         for i, v in enumerate(self.vysledky):
-            meno = ciste_meno(v["nazov"], self.volby["diakritika"]).lower()
+            nazov = cisty_nazov(v["nazov"]) if self.volby.get("ciste_nazvy", True) else v["nazov"]
+            meno = ciste_meno(nazov, self.volby["diakritika"]).lower()
             uz = meno in albumy if v.get("album") else meno in pesnicky
             v["uz"] = uz
             if self.tabulka.exists(str(i)):
@@ -2211,6 +2331,8 @@ class RozsireneOkno(tk.Toplevel):
         self.p_cislovanie = tk.BooleanVar(value=v["cislovanie"])
         self.p_pocet = tk.IntVar(value=v["pocet"])
         self.p_aktualizacie = tk.BooleanVar(value=v.get("aktualizacie", True))
+        self.p_ciste = tk.BooleanVar(value=v.get("ciste_nazvy", True))
+        self.p_obal = tk.BooleanVar(value=v.get("obal", True))
 
         mriezka = ttk.Frame(obsah)
         mriezka.pack(fill="x")
@@ -2228,6 +2350,12 @@ class RozsireneOkno(tk.Toplevel):
             row=r, column=0, columnspan=2, sticky="w", pady=3)
         r += 1
         ttk.Checkbutton(mriezka, text="Číslovať skladby v albumoch (01, 02…)", variable=self.p_cislovanie).grid(
+            row=r, column=0, columnspan=2, sticky="w", pady=3)
+        r += 1
+        ttk.Checkbutton(mriezka, text="Čisté názvy – bez „(Official Video)“, interpret a skladba zvlášť",
+                        variable=self.p_ciste).grid(row=r, column=0, columnspan=2, sticky="w", pady=3)
+        r += 1
+        ttk.Checkbutton(mriezka, text="Vložiť obal do súboru (displej v aute)", variable=self.p_obal).grid(
             row=r, column=0, columnspan=2, sticky="w", pady=3)
         r += 1
         ttk.Checkbutton(mriezka, text="Kontrolovať aktualizácie programu pri štarte (GitHub)",
@@ -2329,6 +2457,7 @@ class RozsireneOkno(tk.Toplevel):
             "hlasitost": self.p_hlasitost.get(), "lufs": lufs, "priecinok": priecinok,
             "diakritika": self.p_diakritika.get(), "cislovanie": self.p_cislovanie.get(), "pocet": pocet,
             "aktualizacie": self.p_aktualizacie.get(),
+            "ciste_nazvy": self.p_ciste.get(), "obal": self.p_obal.get(),
         })
         self.p_lufs.set(lufs)
         self.p_pocet.set(pocet)
@@ -2342,7 +2471,8 @@ class RozsireneOkno(tk.Toplevel):
         for premenna, kluc in ((self.p_hlasitost, "hlasitost"), (self.p_lufs, "lufs"),
                                (self.p_priecinok, "priecinok"), (self.p_diakritika, "diakritika"),
                                (self.p_cislovanie, "cislovanie"), (self.p_pocet, "pocet"),
-                               (self.p_aktualizacie, "aktualizacie")):
+                               (self.p_aktualizacie, "aktualizacie"), (self.p_ciste, "ciste_nazvy"),
+                               (self.p_obal, "obal")):
             premenna.set(PREDVOLBY[kluc])
         self.uloz()
 

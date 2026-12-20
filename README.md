@@ -19,6 +19,9 @@ Veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
 - **Voľné miesto** a odhad, koľko pesničiek sa ešte zmestí.
 - **USB kľúč sa nájde sám**, dá sa aj bezpečne odobrať priamo z programu.
 - Albumy idú do vlastného priečinka, skladby sú očíslované **01, 02…**, názvy sú bez diakritiky (staršie rádiá ju nevedia).
+- **Čisté názvy** – preč „(Official Video)“, „[HD]“, „(Lyrics)“… Interpret, názov, album a číslo skladby
+  sa zapíšu do súboru, takže ich rádio ukáže správne.
+- **Obal na displeji v aute** – do MP3, M4A a FLAC sa vloží obrázok 500×500 (baseline JPEG, ID3v2.3).
 - **Tmavý režim**, **väčšie písmo**, **história hľadania**, obrázky pesničiek a albumov.
 - **Celá obrazovka** (F11) – pri veľkom okne sa ukáže **bočný panel**: detail pesničky s obalom,
   fronta, **obľúbení interpreti**, kľúč a história.
@@ -86,7 +89,7 @@ stačí **Ďalšie informácie → Spustiť aj tak**.
 Skryté okno (`Ctrl+Shift+R`) na pomoc na diaľku:
 
 - **Nastavenia** – zjednotenie hlasitosti a jej cieľ, diakritika v názvoch, číslovanie albumov,
-  názov priečinka na kľúči, počet výsledkov hľadania, kontrola aktualizácií.
+  názov priečinka na kľúči, počet výsledkov hľadania, čisté názvy, obal, kontrola aktualizácií.
 - **Diagnostika** – verzie súčastí, kľúč, voľné miesto; tlačidlo **Kopírovať diagnostiku**.
 - **Test YouTube** a **Aktualizovať yt-dlp**.
 - **Záznam** – chyby aj s detailmi sa zapisujú do `%APPDATA%\YouTubeNaMP3\zaznam.txt`.
