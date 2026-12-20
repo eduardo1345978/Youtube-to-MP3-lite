@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.9.0"
+VERZIA = "1.9.1"
 
 try:
     import yt_dlp
@@ -1491,6 +1491,45 @@ def tmavy_titulok(okno, zapnut):
 # ---------------------------------------------------------------------------
 # Hlavné okno
 # ---------------------------------------------------------------------------
+class Posuvnik(tk.Canvas):
+    """Tenký posuvník: sivá čiara, prejdená časť vo farbe akcentu a malý štvorček.
+    Má rovnaké príkazy ako ttk.Scale (set, get, configure(to=), cget("to"))."""
+
+    def __init__(self, rodic, to=100):
+        super().__init__(rodic, height=px(18), highlightthickness=0, bd=0, cursor="hand2")
+        self._to, self._hodnota = float(to), 0.0
+        self.bind("<Configure>", lambda e: self.prekresli())
+
+    def set(self, hodnota):
+        self._hodnota = float(hodnota)
+        self.prekresli()
+
+    def get(self):
+        return self._hodnota
+
+    def configure(self, cnf=None, **kw):
+        if "to" in kw:
+            self._to = float(kw.pop("to")) or 1.0
+            self.prekresli()
+        if kw or cnf:
+            return super().configure(cnf, **kw)
+    config = configure
+
+    def cget(self, kluc):
+        return self._to if kluc == "to" else super().cget(kluc)
+
+    def prekresli(self):
+        self.delete("all")
+        sirka, vyska = self.winfo_width(), self.winfo_height()
+        super().configure(bg=F["pozadie"])
+        stred, hrubka, pol = vyska // 2, max(2, px(2)), max(4, px(5))
+        x = pol + (sirka - 2 * pol) * max(0.0, min(1.0, self._hodnota / (self._to or 1)))
+        self.create_rectangle(pol, stred - hrubka // 2, sirka - pol, stred + (hrubka + 1) // 2,
+                              fill=F["lista"], width=0)
+        self.create_rectangle(pol, stred - hrubka // 2, x, stred + (hrubka + 1) // 2, fill=F["modra"], width=0)
+        self.create_rectangle(x - pol, stred - pol, x + pol, stred + pol, fill=F["text"], width=0)
+
+
 class Aplikacia(tk.Tk):
     INY = "Iný priečinok…"
 
@@ -1650,7 +1689,7 @@ class Aplikacia(tk.Tk):
         self.tl_pauza.bind("<Button-1>", lambda e: self.pauza())
         self.prehrava_nazov = ttk.Label(self.prehravac_ram, text="", width=34)
         self.prehrava_nazov.pack(side="left", padx=(4, 12))
-        self.posuvnik_cas = ttk.Scale(self.prehravac_ram, from_=0, to=100, orient="horizontal", takefocus=False)
+        self.posuvnik_cas = Posuvnik(self.prehravac_ram)
         self.posuvnik_cas.pack(side="left", fill="x", expand=True)
         # kliknutie kamkoľvek do lišty skočí na to miesto, ťahanie posúva plynulo
         self.posuvnik_cas.bind("<ButtonPress-1>", self.posuvnik_klik)
@@ -1810,6 +1849,8 @@ class Aplikacia(tk.Tk):
     def prefarbi(self):
         """Prefarbí všetko, čo nefarbí ttk štýl (obyčajné tk prvky, roletky, riadky)."""
         self.configure(bg=F["pozadie"])
+        if hasattr(self, "posuvnik_cas"):
+            self.posuvnik_cas.prekresli()
         for widget, bg, fg in self.tk_prvky:
             widget.configure(bg=F[bg])
             if fg:
