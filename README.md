@@ -110,6 +110,7 @@ Všetko je v jednom súbore [`youtube_na_mp3.pyw`](youtube_na_mp3.pyw), s koment
 
 Pripnuté verzie knižníc, SHA-256 pri každom vydaní, aktualizácie len z tohto repozitára s overením.
 Podrobnosti a návod na overenie inštalátora: **[BEZPECNOST.md](BEZPECNOST.md)**.
+Pravidlá podpisovania a ochrana súkromia: **[CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)**.
 
 ## Upozornenie
 

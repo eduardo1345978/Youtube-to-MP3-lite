@@ -85,10 +85,32 @@ jobs:
           Get-Item "YouTube na MP3 - Instalator.exe" | Format-List Name, Length
 
       - name: Uložiť ako artefakt
+        id: artefakt
         uses: actions/upload-artifact@v4
         with:
           name: YouTube na MP3 - Instalator
           path: YouTube na MP3 - Instalator.exe
+
+      # Digitálny podpis cez SignPath – zapne sa sám, keď v Settings → Secrets and variables → Actions
+      # existuje premenná SIGNPATH_ORGANIZATION_ID a tajomstvo SIGNPATH_API_TOKEN.
+      # Podpisujú sa len vydania s tagom v… (každé treba schváliť na signpath.io).
+      - name: Podpísať (SignPath)
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && github.ref_type == 'tag' }}
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: youtube-na-mp3
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.artefakt.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: podpisane
+
+      - name: Použiť podpísaný inštalátor
+        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && github.ref_type == 'tag' }}
+        shell: bash
+        run: cp "podpisane/YouTube na MP3 - Instalator.exe" "YouTube na MP3 - Instalator.exe"
 
       - name: Nahrať do Releases
         shell: bash
