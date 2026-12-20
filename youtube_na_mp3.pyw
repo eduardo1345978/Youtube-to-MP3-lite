@@ -41,16 +41,38 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.11.0"
+VERZIA = "1.12.0"
 
+import importlib.util
 try:
-    import yt_dlp
-    from yt_dlp.utils import DownloadCancelled
+    if importlib.util.find_spec("yt_dlp") is None:
+        raise ImportError("yt_dlp")
     import imageio_ffmpeg
 except ImportError:
     tk.Tk().withdraw()
     messagebox.showerror(NAZOV, "Chýbajú súčasti. Najprv spusti  1 - Instaluj.bat")
     sys.exit(1)
+
+class _Neskoro:
+    """yt-dlp je veľký – načíta sa až pri prvom použití (alebo potichu v pozadí po štarte),
+    aby okno naskočilo rýchlejšie. Navonok sa správa ako obyčajný modul."""
+    _modul = None
+    _zamok = threading.Lock()
+
+    def nacitaj(self):
+        with self._zamok:
+            if _Neskoro._modul is None:
+                import yt_dlp as m
+                import yt_dlp.utils  # noqa: F401
+                _Neskoro._modul = m
+        return _Neskoro._modul
+
+    def __getattr__(self, meno):
+        return getattr(self.nacitaj(), meno)
+
+
+yt_dlp = _Neskoro()
+
 
 # nepovinné súčasti – bez nich program beží, len bez ukážky / obrázkov
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
@@ -200,7 +222,10 @@ def info_o_zostaveni():
 
 
 def zakladne_nastavenia():
-    n = {"quiet": True, "noprogress": True, "no_warnings": True}
+    n = {"quiet": True, "noprogress": True, "no_warnings": True,
+         # pomalá / vypadávajúca wifi: skúšaj znova a pokračuj tam, kde to prestalo
+         "retries": 10, "fragment_retries": 10, "extractor_retries": 3, "file_access_retries": 5,
+         "socket_timeout": 30, "continuedl": True}
     deno = najdi_deno()
     if deno:
         n["js_runtimes"] = {"deno": {"path": deno}}
@@ -830,25 +855,61 @@ def nacitaj_interpreta(meno, posta, cislo, pocet=25):
         posta.put(("chyba", f"Interpreta sa nepodarilo načítať:\n{chyba}", cislo))
 
 
+PRIECINOK_OBALOV = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "YouTubeNaMP3", "obaly")
+
+
+def obrazok_z_pamati(adresa, rozmer):
+    """Obal stiahne len raz – zmenšený ho uloží na disk a nabudúce ho vezme odtiaľ (bez internetu)."""
+    import hashlib
+    meno = hashlib.sha1(f"{adresa}|{rozmer[0]}x{rozmer[1]}".encode()).hexdigest() + ".jpg"
+    cesta = os.path.join(PRIECINOK_OBALOV, meno)
+    try:
+        if os.path.exists(cesta):
+            with Image.open(cesta) as o:
+                return o.convert("RGB")
+    except Exception:
+        pass
+    obr = Image.open(BytesIO(stiahni_text(adresa, timeout=10))).convert("RGB")
+    s, v = obr.size                             # orežeme na požadovaný pomer a zmenšíme
+    nova_v = int(s * rozmer[1] / rozmer[0])
+    if nova_v < v:
+        hore = (v - nova_v) // 2
+        obr = obr.crop((0, hore, s, hore + nova_v))
+    obr = obr.resize(rozmer, Image.LANCZOS)
+    try:
+        os.makedirs(PRIECINOK_OBALOV, exist_ok=True)
+        obr.save(cesta, "JPEG", quality=88)
+    except OSError:
+        pass
+    return obr
+
+
+def uprac_obaly(max_suborov=3000):
+    """Aby pamäť obalov nerástla donekonečna: zmaže najstaršie."""
+    try:
+        subory = [os.path.join(PRIECINOK_OBALOV, f) for f in os.listdir(PRIECINOK_OBALOV)]
+        if len(subory) > max_suborov:
+            subory.sort(key=os.path.getmtime)
+            for f in subory[:len(subory) - max_suborov]:
+                os.remove(f)
+    except OSError:
+        pass
+
+
 def nacitaj_obrazky(polozky, kolo, posta):
-    """Stiahne náhľady (6 naraz) a zmenší ich. PhotoImage sa robí až v hlavnom vlákne."""
+    """Načíta náhľady – najprv tie hore (viditeľné), z pamäte na disku hneď, ostatné z internetu.
+    Len 4 naraz, aby na pomalej wifi nebrzdili ostatné. PhotoImage sa robí až v hlavnom vlákne."""
     if Image is None:
         return
     from concurrent.futures import ThreadPoolExecutor
 
     def jeden(i, adresa):
         try:
-            obr = Image.open(BytesIO(stiahni_text(adresa, timeout=8))).convert("RGB")
-            s, v = obr.size                     # orežeme na 16:9 a zmenšíme
-            nova_v = int(s * OBRAZOK[1] / OBRAZOK[0])
-            if nova_v < v:
-                hore = (v - nova_v) // 2
-                obr = obr.crop((0, hore, s, hore + nova_v))
-            posta.put(("obrazok", kolo, i, obr.resize(OBRAZOK, Image.LANCZOS)))
+            posta.put(("obrazok", kolo, i, obrazok_z_pamati(adresa, OBRAZOK)))
         except Exception:
             pass
-    with ThreadPoolExecutor(6) as vlakna:
-        for i, p in enumerate(polozky):
+    with ThreadPoolExecutor(4) as vlakna:
+        for i, p in enumerate(polozky):        # poradie = zhora nadol, viditeľné idú prvé
             if p.get("obrazok"):
                 vlakna.submit(jeden, i, p["obrazok"])
 
@@ -860,13 +921,7 @@ def nacitaj_velky_obrazok(adresa, kolo, posta, rozmer=None):
     rozmer = rozmer or (px(272), px(153))
     try:
         adresa = adresa.replace("/mqdefault.jpg", "/hqdefault.jpg")
-        obr = Image.open(BytesIO(stiahni_text(adresa, timeout=8))).convert("RGB")
-        s, v = obr.size
-        nova_v = int(s * rozmer[1] / rozmer[0])
-        if nova_v < v:
-            hore = (v - nova_v) // 2
-            obr = obr.crop((0, hore, s, hore + nova_v))
-        posta.put(("detail_obrazok", kolo, obr.resize(rozmer, Image.LANCZOS)))
+        posta.put(("detail_obrazok", kolo, obrazok_z_pamati(adresa, tuple(rozmer))))
     except Exception:
         pass
 
@@ -881,7 +936,7 @@ def pocet_pozreti(n):
     return f"{n} pozretí"
 
 
-def priprav_ukazku(zdroj, je_subor, posta):
+def priprav_ukazku(zdroj, je_subor, posta, vopred=False):
     """
     Pripraví celú pesničku na vypočutie ako OGG (pygame v ňom vie posúvať).
     zdroj = odkaz na YouTube (pri albume sa vezme 1. pesnička) alebo súbor na kľúči.
@@ -910,10 +965,14 @@ def priprav_ukazku(zdroj, je_subor, posta):
                                creationflags=BEZ_OKNA).stderr
         h, m, s = re.search(r"Duration: (\d+):(\d+):([\d.]+)", vypis).groups()
         dlzka = int(h) * 3600 + int(m) * 60 + float(s)
-        posta.put(("ukazka", ogg, nazov, dlzka, docasny))
+        posta.put(("ukazka_vopred" if vopred else "ukazka", ogg, nazov, dlzka, docasny) +
+                  ((zdroj,) if vopred else ()))
     except Exception as chyba:
-        log.exception("Ukážka %s zlyhala", zdroj)
         shutil.rmtree(docasny, ignore_errors=True)
+        if vopred:                                 # nevadí – pri kliknutí sa skúsi normálne
+            posta.put(("ukazka_vopred_zlyhala", zdroj))
+            return
+        log.exception("Ukážka %s zlyhala", zdroj)
         posta.put(("chyba_ukazky", f"Ukážka nefunguje:\n{chyba}"))
 
 
@@ -1145,7 +1204,7 @@ def stiahni_polozku(uloha, posta, zrus):
 
     def pri_stahovani(d):
         if zrus.is_set():
-            raise DownloadCancelled("Zrušené")          # takto sa dá yt-dlp zastaviť
+            raise yt_dlp.utils.DownloadCancelled("Zrušené")          # takto sa dá yt-dlp zastaviť
         info = d.get("info_dict", {})
         poradie = ""
         if info.get("playlist_index") and info.get("n_entries"):
@@ -1189,7 +1248,7 @@ def stiahni_polozku(uloha, posta, zrus):
         try:
             with yt_dlp.YoutubeDL(n) as ydl:
                 info = ydl.extract_info(polozka["odkaz"], download=True)
-        except DownloadCancelled:
+        except yt_dlp.utils.DownloadCancelled:
             raise Zrusene()
         if not info:
             raise RuntimeError("Nedá sa stiahnuť (možno len pre Premium alebo s vekovým obmedzením).")
@@ -1258,13 +1317,48 @@ def stiahni_polozku(uloha, posta, zrus):
 SUCASNE_STAHOVANIA = 2
 
 
+def pockaj_na_kluc(uloha, posta, zrus):
+    """Keď kľúč počas sťahovania vytiahnu, nečakáme chybu – počkáme, kým ho zastrčia späť."""
+    if os.path.isdir(uloha["ciel"]):
+        return
+    koren = os.path.splitdrive(uloha["ciel"])[0] or uloha["ciel"]
+    posta.put(("kluc_chyba", koren))
+    while not os.path.isdir(uloha["ciel"]):
+        if zrus.is_set():
+            raise Zrusene()
+        time.sleep(1)
+    posta.put(("kluc_spat", koren))
+
+
 def stahovac(fronta, posta, zrus):
     """Beží stále v pozadí: berie úlohy z fronty a sťahuje ich jednu po druhej."""
     while True:
         uloha = fronta.get()
         posta.put(("zacina", uloha))
         try:
-            pocet = stiahni_polozku(uloha, posta, zrus)
+            pocet = None
+            for pokus in range(3):
+                pockaj_na_kluc(uloha, posta, zrus)
+                try:
+                    pocet = stiahni_polozku(uloha, posta, zrus)
+                    break
+                except Zrusene:
+                    raise
+                except Exception as chyba:
+                    text = str(chyba).lower()
+                    natrvalo = any(s in text for s in ("premium", "sign in", "private", "unavailable",
+                                                       "copyright", "nedá sa stiahnuť"))
+                    if natrvalo or pokus == 2:
+                        if not os.path.isdir(uloha["ciel"]):
+                            if pokus < 2:
+                                continue           # kľúč vytiahnutý – pockaj_na_kluc v ďalšom kole
+                        raise
+                    log.warning("Pokus %d zlyhal (%s), skúšam znova", pokus + 1, chyba)
+                    posta.put(("priebeh", "Spojenie vypadlo – skúšam znova…", 0, uloha))
+                    for _ in range(5 * (pokus + 1)):     # 5 s, potom 10 s
+                        if zrus.is_set():
+                            raise Zrusene()
+                        time.sleep(1)
             posta.put(("hotova", uloha, pocet))
         except Zrusene:
             log.info("Zrušené: %s", uloha["polozka"]["nazov"])
@@ -1607,7 +1701,9 @@ class Aplikacia(tk.Tk):
         # dve sťahovania naraz: kým jedno prevádza zvuk (procesor), druhé už sťahuje (internet)
         for _ in range(SUCASNE_STAHOVANIA):
             threading.Thread(target=stahovac, args=(self.fronta, self.posta, self.zrus), daemon=True).start()
-        self.priebehy = {}                 # id úlohy -> percento (pre spoločnú lištu)
+        self.priebehy = {}
+        self.pripravene = {}               # odkaz -> ukážka pripravená vopred (myš nad riadkom)
+        self.pripravuje = set()                 # id úlohy -> percento (pre spoločnú lištu)
 
         self.rezim = tk.StringVar(value="pesnicky")
         self.kluc = tk.StringVar()
@@ -1630,7 +1726,15 @@ class Aplikacia(tk.Tk):
         if self.zostavenie and self.volby.get("aktualizacie", True):
             threading.Thread(target=skontroluj_aktualizaciu, args=(self.zostavenie["datum"], self.posta),
                              daemon=True).start()
-        log.info("Spustené %s %s (yt-dlp %s)", NAZOV, VERZIA, yt_dlp.version.__version__)
+        log.info("Spustené %s %s", NAZOV, VERZIA)
+
+        def zahrej():                      # yt-dlp sa načíta v pozadí, kým sa používateľ rozhliada
+            try:
+                log.info("yt-dlp %s pripravené", yt_dlp.version.__version__)
+            except Exception:
+                log.exception("yt-dlp sa nepodarilo načítať")
+        threading.Thread(target=zahrej, daemon=True).start()
+        threading.Thread(target=uprac_obaly, daemon=True).start()
 
     def nastav_ikonu(self):
         zaklad = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -2241,6 +2345,13 @@ class Aplikacia(tk.Tk):
 
     def kurzor_nad_zoznamom(self, udalost):
         riadok = self.tabulka.identify_row(udalost.y)
+        if riadok != getattr(self, "nad_riadkom", None):    # myš prešla na iný riadok
+            self.nad_riadkom = riadok
+            if getattr(self, "casovac_vopred", None):
+                self.after_cancel(self.casovac_vopred)
+                self.casovac_vopred = None
+            if riadok:
+                self.casovac_vopred = self.after(900, lambda r=int(riadok): self.priprav_vopred(r))
         self.tabulka.configure(cursor="hand2" if riadok else "")
         # tooltip-like nápoveda v stavovom riadku
         if riadok and self.rezim.get() != "kluc" and int(riadok) < len(self.vysledky) and not self.v_procese:
@@ -2473,6 +2584,32 @@ class Aplikacia(tk.Tk):
     # =====================================================================
     # Prehrávač ukážky (pygame)
     # =====================================================================
+    def priprav_vopred(self, i):
+        """Myš chvíľu stojí nad pesničkou -> potichu pripravíme ukážku, aby ▶ hralo hneď."""
+        self.casovac_vopred = None
+        if (self.v_procese or self.hra is not None or i >= len(self.vysledky) or pygame is False
+                or self.rezim.get() == "kluc"):
+            return                                 # pri sťahovaní nezaberáme wifi
+        v = self.vysledky[i]
+        odkaz = v.get("odkaz")
+        if not odkaz or v.get("album") or odkaz in self.pripravene or odkaz in self.pripravuje:
+            return
+        if len(self.pripravuje) >= 1:
+            return                                 # naraz len jedna
+        self.pripravuje.add(odkaz)
+        threading.Thread(target=priprav_ukazku, args=(odkaz, False, self.posta, True), daemon=True).start()
+
+    def uloz_pripravenu(self, ogg, nazov, dlzka, priecinok, odkaz):
+        self.pripravuje.discard(odkaz)
+        if getattr(self, "caka_na", None) == odkaz and self.hra is not None:
+            self.caka_na = None                    # už naň klikli – hneď hrať
+            self.spusti_ukazku(ogg, nazov, dlzka, priecinok)
+            return
+        self.pripravene[odkaz] = (ogg, nazov, dlzka, priecinok)
+        while len(self.pripravene) > 3:            # držíme len posledné 3
+            stara = next(iter(self.pripravene))
+            shutil.rmtree(self.pripravene.pop(stara)[3], ignore_errors=True)
+
     def vypocuj(self, i):
         if not nacitaj_pygame():
             messagebox.showinfo(NAZOV, "Prehrávač nie je nainštalovaný. Spusti  1 - Instaluj.bat")
@@ -2483,6 +2620,12 @@ class Aplikacia(tk.Tk):
         self.oznac_riadok(i)
         v = self.vysledky[i]
         je_subor = "cesta" in v
+        if not je_subor and v.get("odkaz") in self.pripravene:
+            self.spusti_ukazku(*self.pripravene.pop(v["odkaz"]))      # pripravená vopred -> hneď
+            return
+        if not je_subor and v.get("odkaz") in self.pripravuje:
+            self.caka_na = v["odkaz"]              # práve sa pripravuje – počkáme na ňu
+            return
         threading.Thread(target=priprav_ukazku, args=(v["cesta"] if je_subor else v["odkaz"], je_subor,
                                                        self.posta), daemon=True).start()
 
@@ -2837,6 +2980,8 @@ class Aplikacia(tk.Tk):
               for m in [re.match(r"^(\d{3}) ", f)] if m]
         zaciatok = max(uz, default=0)
         index_formatu = [f[0] for f in FORMATY].index(self.format.get())
+        if not self.zmesti_sa(polozky, ciel, index_formatu):
+            return
         if not self.v_procese:
             self.vysledok_fronty = {"subory": 0, "chyby": []}
         for k, p in enumerate(polozky, start=zaciatok + 1):
@@ -2970,6 +3115,27 @@ class Aplikacia(tk.Tk):
         self.tl_zrus.pack(side="left", padx=(12, 0))
         self.ukaz_frontu()
         self.aktualizuj_tlacidla()
+
+    def zmesti_sa(self, polozky, ciel, index_formatu):
+        """Odhadne veľkosť (dĺžka × MB za minútu) a upozorní, ak sa to nezmestí na kľúč."""
+        minut = 0.0
+        for p in polozky:
+            if p.get("album"):
+                m = re.search(r"(\d+) skladb", p.get("info") or "")
+                minut += (int(m.group(1)) if m else 12) * 4.5
+            else:
+                minut += (cas_na_sekundy(re.sub(r"^.*?(\d+:\d+(:\d+)?).*$", r"\1", p.get("info") or "")) or 270) / 60
+        potrebne = minut * FORMATY[index_formatu][4] * 1024 * 1024
+        try:
+            volne = shutil.disk_usage(ciel).free
+        except OSError:
+            return True
+        if potrebne <= volne * 0.97:
+            return True
+        mb = lambda b: f"{b / 1024 / 1024:,.0f} MB".replace(",", " ")
+        return messagebox.askyesno(NAZOV, f"Na kľúč sa to asi nezmestí.\n\nTreba približne {mb(potrebne)}, "
+                                          f"voľné je {mb(volne)}.\n\nVymaž niečo na záložke Na kľúči, "
+                                          f"alebo zvoľ menší formát (MP3).\n\nSkúsiť aj tak?", icon="warning")
 
     def ukaz_frontu(self, nazov=None):
         self.stav.unbind("<Button-1>")
@@ -3580,6 +3746,19 @@ class Aplikacia(tk.Tk):
                         self.obrazky[i] = foto
                         self.tabulka.item(str(i), image=foto)
 
+                elif druh == "ukazka_vopred":
+                    self.uloz_pripravenu(*sprava[1:])
+
+                elif druh == "ukazka_vopred_zlyhala":
+                    self.pripravuje.discard(sprava[1])
+                    if getattr(self, "caka_na", None) == sprava[1] and self.hra is not None:
+                        self.caka_na = None
+                        i = self.hra
+                        self.hra = None
+                        threading.Thread(target=priprav_ukazku, args=(sprava[1], False, self.posta),
+                                         daemon=True).start()
+                        self.hra = i
+
                 elif druh == "ukazka":
                     _, ogg, nazov, dlzka, priecinok = sprava
                     if self.hra is None:                   # medzitým to používateľ zrušil
@@ -3633,6 +3812,14 @@ class Aplikacia(tk.Tk):
                     self.stav_v_bocnom(sprava[1], "✓ hotovo", "zelena")
                     self.uloha_skoncila(sprava[1])
 
+                elif druh == "kluc_chyba":
+                    self.stav.configure(text=f"Kľúč {sprava[1]} chýba – zastrč ho späť, sťahovanie počká.",
+                                        foreground=F["cerveny_text"])
+                    self.upozorni()
+
+                elif druh == "kluc_spat":
+                    self.stav.configure(text="Kľúč je späť, pokračujem…", foreground=F["sivy"])
+
                 elif druh == "zrusena":
                     self.stav_v_bocnom(sprava[1], "zrušené", "sivy")
                     self.uloha_skoncila(sprava[1])
@@ -3667,6 +3854,8 @@ class Aplikacia(tk.Tk):
         if self.v_procese and not messagebox.askyesno(NAZOV, "Ešte sa sťahuje. Naozaj zavrieť?"):
             return
         self.zastav_ukazku()
+        for ukazka in self.pripravene.values():   # ukážky pripravené vopred už netreba
+            shutil.rmtree(ukazka[3], ignore_errors=True)
         try:
             if self.attributes("-fullscreen"):
                 self.attributes("-fullscreen", False)
