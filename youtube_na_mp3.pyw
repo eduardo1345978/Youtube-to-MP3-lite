@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.10.0"
+VERZIA = "1.11.0"
 
 try:
     import yt_dlp
@@ -578,7 +578,8 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True, cislo=0):
         adresa_yt = (f"https://www.youtube.com/results?search_query={q}&sp=EgIQAw%253D%253D" if albumy
                      else f"ytsearch{pocet}:{hladane}")
         adresa_music = f"https://music.youtube.com/search?q={q}#{'albums' if albumy else 'songs'}"
-        with ThreadPoolExecutor(2) as vlakna:              # obe hľadania bežia súčasne
+        vlakna = ThreadPoolExecutor(2)                   # obe hľadania bežia súčasne
+        try:
             buduce_yt = vlakna.submit(_hladaj_raz, adresa_yt, pocet)
             buduce_music = (vlakna.submit(ytm_hladaj, hladane, "albums" if albumy else "songs", pocet)
                             if youtube_music else None)
@@ -593,12 +594,19 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True, cislo=0):
                         zaznamy_music = [e for e in _hladaj_raz(adresa_music, pocet) if e.get("title")]
                     except Exception:
                         log.info("YouTube Music cez yt-dlp zlyhalo", exc_info=True)
-            try:
-                zaznamy_yt = buduce_yt.result()
-            except Exception:
-                if not zaznamy_music:
-                    raise
+            # YouTube Music je rýchle (priama otázka); yt-dlp je pomalé. Keď YouTube Music
+            # našlo dosť, na yt-dlp nečakáme – výsledky sú hneď.
+            if zaznamy_music and (albumy or len(zaznamy_music) >= min(12, pocet)):
                 zaznamy_yt = []
+            else:
+                try:
+                    zaznamy_yt = buduce_yt.result()
+                except Exception:
+                    if not zaznamy_music:
+                        raise
+                    zaznamy_yt = []
+        finally:
+            vlakna.shutdown(wait=False)
 
         if albumy:
             if zaznamy_music:
@@ -1148,9 +1156,9 @@ def stiahni_polozku(uloha, posta, zrus):
             if percent == posledne["percent"]:
                 return                                 # bez zmeny – okno zbytočne neprekresľujeme
             posledne["percent"] = percent
-            posta.put(("priebeh", f"{info.get('title', '')}{poradie}", percent))
+            posta.put(("priebeh", f"{info.get('title', '')}{poradie}", percent, uloha))
         elif d["status"] == "finished":
-            posta.put(("priebeh", f"Upravujem zvuk{poradie}", 100))
+            posta.put(("priebeh", f"Upravujem zvuk{poradie}", 100, uloha))
 
     prevod = {"key": "FFmpegExtractAudio", "preferredcodec": kodek}
     if kvalita:
@@ -1245,6 +1253,9 @@ def stiahni_polozku(uloha, posta, zrus):
         return ulozene
     finally:
         shutil.rmtree(docasny, ignore_errors=True)
+
+
+SUCASNE_STAHOVANIA = 2
 
 
 def stahovac(fronta, posta, zrus):
@@ -1593,7 +1604,10 @@ class Aplikacia(tk.Tk):
         self.zrus = threading.Event()
         self.v_procese = 0                 # koľko úloh ešte nie je hotových
         self.vysledok_fronty = {"subory": 0, "chyby": []}
-        threading.Thread(target=stahovac, args=(self.fronta, self.posta, self.zrus), daemon=True).start()
+        # dve sťahovania naraz: kým jedno prevádza zvuk (procesor), druhé už sťahuje (internet)
+        for _ in range(SUCASNE_STAHOVANIA):
+            threading.Thread(target=stahovac, args=(self.fronta, self.posta, self.zrus), daemon=True).start()
+        self.priebehy = {}                 # id úlohy -> percento (pre spoločnú lištu)
 
         self.rezim = tk.StringVar(value="pesnicky")
         self.kluc = tk.StringVar()
@@ -2962,7 +2976,7 @@ class Aplikacia(tk.Tk):
         self.stav.configure(cursor="")
         if nazov:
             self.aktualne_stahovanie = nazov
-        zvysok = self.v_procese - 1
+        zvysok = self.v_procese - max(1, len(getattr(self, "priebehy", {})))
         text = f"Sťahujem  ·  {getattr(self, 'aktualne_stahovanie', '')}"
         if zvysok > 0:
             text += f"  ·  vo fronte ešte {zvysok}"
@@ -2991,7 +3005,9 @@ class Aplikacia(tk.Tk):
         self.zrus.set()                            # …a zastavíme to, čo sa práve sťahuje
         self.stav.configure(text="Ruším…", foreground=F["sivy"])
 
-    def uloha_skoncila(self):
+    def uloha_skoncila(self, uloha=None):
+        if uloha:
+            self.priebehy.pop(uloha["id"], None)
         self.v_procese -= 1
         if self.v_procese <= 0:
             self.v_procese = 0
@@ -3599,32 +3615,34 @@ class Aplikacia(tk.Tk):
                     messagebox.showerror(NAZOV, sprava[1])
 
                 elif druh == "zacina":
-                    self.lista["value"] = 0
-                    self.aktualna_uloha = sprava[1]
+                    self.priebehy[sprava[1]["id"]] = 0
+                    self.lista["value"] = sum(self.priebehy.values()) / len(self.priebehy)
                     self.stav_v_bocnom(sprava[1], "sťahujem…", "modry_text")
                     self.ukaz_frontu(sprava[1]["polozka"]["nazov"])
 
                 elif druh == "priebeh":
-                    self.lista["value"] = sprava[2]
+                    uloha = sprava[3]
+                    if uloha["id"] in self.priebehy:
+                        self.priebehy[uloha["id"]] = sprava[2]
+                        self.lista["value"] = sum(self.priebehy.values()) / len(self.priebehy)
                     self.ukaz_frontu(sprava[1])
-                    if getattr(self, "aktualna_uloha", None):
-                        self.stav_v_bocnom(self.aktualna_uloha, f"{sprava[2]} %", "modry_text")
+                    self.stav_v_bocnom(uloha, f"{sprava[2]} %", "modry_text")
 
                 elif druh == "hotova":
                     self.vysledok_fronty["subory"] += sprava[2]
                     self.stav_v_bocnom(sprava[1], "✓ hotovo", "zelena")
-                    self.uloha_skoncila()
+                    self.uloha_skoncila(sprava[1])
 
                 elif druh == "zrusena":
                     self.stav_v_bocnom(sprava[1], "zrušené", "sivy")
-                    self.uloha_skoncila()
+                    self.uloha_skoncila(sprava[1])
                     if not self.v_procese:
                         self.stav.configure(text="Sťahovanie zrušené.", foreground=F["sivy"])
 
                 elif druh == "zlyhala":
                     self.stav_v_bocnom(sprava[1], "✕ chyba", "cerveny_text")
                     self.vysledok_fronty["chyby"].append(f"{sprava[1]['polozka']['nazov']} – {sprava[2]}")
-                    self.uloha_skoncila()
+                    self.uloha_skoncila(sprava[1])
 
                 elif druh in ("test", "aktualizacia"):
                     if self.rozsirene_okno and self.rozsirene_okno.winfo_exists():
