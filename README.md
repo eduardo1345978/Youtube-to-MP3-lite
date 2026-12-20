@@ -25,6 +25,8 @@ Veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
 - **Fronta** – kým sa sťahuje, dá sa hľadať ďalej. Sťahovanie sa dá kedykoľvek zrušiť.
 - **Záložka Na kľúči** – čo už na kľúči je, vypočutie aj mazanie. Pri výsledkoch hľadania je napísané **„✓ už máš“**.
 - **Voľné miesto** a odhad, koľko pesničiek sa ešte zmestí.
+- **Kontrola kľúča** – nájde poškodené a neúplné súbory, prázdne súbory a pesničky bez obalu či názvu.
+  **Opraviť problémy** doplní obal a značky podľa YouTube Music a poškodené súbory stiahne znova.
 - **USB kľúč sa nájde sám**, dá sa aj bezpečne odobrať priamo z programu.
 - Albumy idú do vlastného priečinka, skladby sú očíslované **01, 02…**, názvy sú bez diakritiky (staršie rádiá ju nevedia).
 - **Čisté názvy** – preč „(Official Video)“, „[HD]“, „(Lyrics)“… Interpret, názov, album a číslo skladby

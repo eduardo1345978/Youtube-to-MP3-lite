@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.6.0"
+VERZIA = "1.7.0"
 
 try:
     import yt_dlp
@@ -892,6 +892,122 @@ def priprav_ukazku(zdroj, je_subor, posta):
         posta.put(("chyba_ukazky", f"Ukážka nefunguje:\n{chyba}"))
 
 
+# ---------------------------------------------------------------------------
+# Kontrola kľúča: poškodené súbory, chýbajúci obal a značky
+# ---------------------------------------------------------------------------
+def kontroluj_subor(cesta):
+    """Vráti zoznam problémov jedného súboru, napr. ['bez obalu']. Prázdny zoznam = všetko OK."""
+    import mutagen
+    if os.path.getsize(cesta) == 0:
+        return ["prázdny súbor"]
+    try:
+        m = mutagen.File(cesta)
+    except Exception:
+        m = None
+    if m is None or not getattr(m, "info", None) or (getattr(m.info, "length", 0) or 0) < 1:
+        return ["poškodený"]
+    # celé dekódovanie: zachytí aj súbory, ktoré sa v strede zaseknú alebo skončia skôr
+    try:
+        r = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-v", "error", "-i", cesta, "-map", "0:a",
+                            "-f", "null", "-progress", "pipe:1", "-"],
+                           capture_output=True, text=True, timeout=120, creationflags=BEZ_OKNA)
+        if r.returncode != 0 or len([l for l in r.stderr.splitlines() if l.strip()]) > 2:
+            return ["poškodený"]
+        # useknutý súbor sa dekóduje bez chyby, len je kratší, ako hovorí jeho hlavička
+        prehrane = re.findall(r"out_time_us=(\d+)", r.stdout)
+        if prehrane and m.info.length > 10 and int(prehrane[-1]) / 1e6 < m.info.length * 0.9 - 2:
+            return ["poškodený (neúplný)"]
+    except subprocess.TimeoutExpired:
+        return ["poškodený"]
+    problemy = []
+    pripona = cesta.rsplit(".", 1)[-1].lower()
+    tagy = m.tags
+    if pripona == "mp3":
+        ma_obal = bool(tagy and tagy.getall("APIC"))
+        ma_nazov = bool(tagy and tagy.get("TIT2") and tagy.get("TPE1"))
+    elif pripona == "m4a":
+        ma_obal = bool(tagy and tagy.get("covr"))
+        ma_nazov = bool(tagy and tagy.get("\xa9nam") and tagy.get("\xa9ART"))
+    elif pripona == "flac":
+        ma_obal = bool(m.pictures)
+        ma_nazov = bool(tagy and tagy.get("title") and tagy.get("artist"))
+    else:
+        return []                                   # WAV a iné nemajú obal ani značky
+    if not ma_obal:
+        problemy.append("bez obalu")
+    if not ma_nazov:
+        problemy.append("bez názvu")
+    return problemy
+
+
+def skontroluj_kluc(subory, kolo, posta):
+    """Skontroluje všetky súbory (2 naraz) a priebežne posiela výsledky."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    hotove = 0
+    with ThreadPoolExecutor(2) as vlakna:
+        buduce = {vlakna.submit(kontroluj_subor, s["cesta"]): i for i, s in enumerate(subory)}
+        for b in as_completed(buduce):
+            hotove += 1
+            try:
+                problemy = b.result()
+            except Exception:
+                problemy = ["poškodený"]
+            posta.put(("kontrola", kolo, buduce[b], problemy, hotove, len(subory)))
+    posta.put(("kontrola_hotova", kolo))
+
+
+def _meno_zo_suboru(cesta):
+    """'E:\\Hudba\\Drukqs\\09 Aphex Twin - Avril 14th (2).mp3' -> ('Aphex Twin - Avril 14th', 'Drukqs', 9)"""
+    stem = os.path.splitext(os.path.basename(cesta))[0]
+    cislo = re.match(r"^(\d{1,3}) ", stem)
+    meno = re.sub(r" \(\d+\)$", "", re.sub(r"^\d{1,3} ", "", stem))     # bez čísla skladby a "(2)"
+    priecinok = os.path.basename(os.path.dirname(cesta))
+    return meno, priecinok, int(cislo.group(1)) if cislo else None
+
+
+def oprav_subory(polozky, korenovy_priecinok, posta):
+    """
+    Doplní obal a značky (nájde pesničku na YouTube Music podľa mena súboru).
+    Poškodené súbory pošle naspäť oknu, aby ich zaradilo do fronty na nové stiahnutie.
+    """
+    for i, p in polozky:
+        meno, priecinok, cislo = _meno_zo_suboru(p["cesta"])
+        album = priecinok if os.path.normpath(os.path.dirname(p["cesta"])) != os.path.normpath(korenovy_priecinok) \
+            else None
+        try:
+            interpret, skladba = interpret_a_skladba(meno)
+            najdena = najdi_povodnu_nahravku({"title": meno, "channel": interpret, "id": None})
+            if not najdena and " - " not in meno and album:
+                najdena = najdi_povodnu_nahravku({"title": f"{album} {meno}", "channel": "", "id": None})
+            if "poškodený" in p.get("problem", "") or "prázdny" in p.get("problem", ""):
+                if not najdena:
+                    posta.put(("oprava", i, "✕ nenašiel som na YouTube"))
+                    continue
+                najdena.update({"nahradit": p["cesta"], "album_nazov": album, "cislo": cislo})
+                posta.put(("oprava_stiahnut", i, najdena))
+                continue
+            obal = None
+            if najdena and najdena.get("obrazok") and Image is not None:
+                adresa = najdena["obrazok"].replace("/mqdefault.jpg", "/hqdefault.jpg")
+                docasny = os.path.join(tempfile.mkdtemp(prefix="yt_obal_"), "obal.jpg")
+                with open(docasny, "wb") as f:
+                    f.write(stiahni_text(adresa))
+                obal = priprav_obal(docasny)
+                shutil.rmtree(os.path.dirname(docasny), ignore_errors=True)
+            if najdena and " - " in najdena["nazov"]:
+                interpret, skladba = interpret_a_skladba(najdena["nazov"])
+            if not obal and not interpret:
+                posta.put(("oprava", i, "✕ nenašiel som na YouTube"))
+                continue
+            zapis_znacky(p["cesta"], p["cesta"].rsplit(".", 1)[-1].lower(), interpret, skladba, album, cislo, obal)
+            log.info("Opravené značky/obal: %s", p["cesta"])
+            posta.put(("oprava", i, "✓ opravené" if obal else "✓ doplnený názov (obal sa nenašiel)"))
+        except Exception as chyba:
+            log.exception("Oprava %s zlyhala", p["cesta"])
+            posta.put(("oprava", i, f"✕ {chyba}"[:40]))
+    posta.put(("oprava_hotova",))
+
+
 class Zrusene(Exception):
     pass
 
@@ -965,7 +1081,9 @@ def stiahni_polozku(uloha, posta, zrus):
         pesnicky = [e for e in (info.get("entries") or [info]) if e]
         nazov_albumu = re.sub(r"^(Album|EP|Single|Singel)\s*[-–]\s*", "", cisty_nazov(info.get("title", ""))) \
             if je_album else polozka.get("album_nazov")
-        if not je_album and polozka.get("album_nazov"):     # jedna skladba vybraná z otvoreného albumu
+        if polozka.get("nahradit"):
+            ciel = os.path.dirname(polozka["nahradit"])
+        elif not je_album and polozka.get("album_nazov"):     # jedna skladba vybraná z otvoreného albumu
             ciel = os.path.join(cielovy_priecinok, ciste_meno(polozka["album_nazov"], volby["diakritika"]))
             os.makedirs(ciel, exist_ok=True)
         for i, p in enumerate(pesnicky, start=1):
@@ -994,7 +1112,16 @@ def stiahni_polozku(uloha, posta, zrus):
                 meno = f"{i:02d} {meno}"     # 01, 02... aby hrali v poradí
             elif polozka.get("cislo") and volby["cislovanie"]:
                 meno = f"{polozka['cislo']:02d} {meno}"
-            shutil.move(subor, volne_meno(ciel, meno, pripona))
+            if polozka.get("nahradit"):                       # oprava poškodeného súboru: rovnaké meno a miesto
+                stary = polozka["nahradit"]
+                novy = os.path.splitext(stary)[0] + "." + pripona
+                if os.path.exists(stary):
+                    os.remove(stary)
+                if os.path.exists(novy):
+                    os.remove(novy)
+                shutil.move(subor, novy)
+            else:
+                shutil.move(subor, volne_meno(ciel, meno, pripona))
             ulozene += 1
         if ulozene == 0:
             raise RuntimeError("Nedá sa stiahnuť (možno len pre Premium alebo s vekovým obmedzením).")
@@ -1470,6 +1597,13 @@ class Aplikacia(tk.Tk):
         self.riadok_kluca = ttk.Frame(obsah)
         self.suhrn_kluca = ttk.Label(self.riadok_kluca, text="", style="Maly.TLabel")
         self.suhrn_kluca.pack(side="left")
+        self.tl_oprav = ttk.Label(self.riadok_kluca, text="", style="Odkaz.TLabel", cursor="hand2")
+        self.tl_oprav.bind("<Button-1>", lambda e: self.oprav_problemy())
+        self.tl_kontrola = ttk.Label(self.riadok_kluca, text="🔍 Skontrolovať kľúč", style="Odkaz.TLabel",
+                                     cursor="hand2")
+        self.tl_kontrola.pack(side="right")
+        self.tl_kontrola.bind("<Button-1>", lambda e: self.skontroluj())
+        self.kontroluje = False
 
         # ----- zoznam
         # lišta otvoreného albumu: ← Albumy · Drukqs · Aphex Twin · 30 skladieb · Vybrať všetky
@@ -1781,7 +1915,8 @@ class Aplikacia(tk.Tk):
         self.aktivny = None
         je_kluc = self.rezim.get() == "kluc"
         # albumy majú dlhší popis ("Album 2001 · 13 skladieb ›") -> širší stĺpec
-        self.tabulka.column("info", width=255 if any(v.get("album") for v in self.vysledky) else 110)
+        self.tabulka.column("info", width=255 if any(v.get("album") for v in self.vysledky) else
+                            240 if je_kluc else 110)                # na kľúči: "⚠ poškodený (neúplný)"
         for i, v in enumerate(self.vysledky):
             self.tabulka.insert("", "end", iid=str(i), text="",
                                 image="" if je_kluc else self.prazdny_obrazok,
@@ -1885,6 +2020,11 @@ class Aplikacia(tk.Tk):
         if i in self.vybrane:
             pismo = F["cerveny_text"] if kluc else F["modry_text"]
             pozadie = F["riadok_zmazat"] if kluc else F["riadok_vybrany"]
+        elif i < len(self.vysledky) and self.vysledky[i].get("problem"):
+            problem = self.vysledky[i]["problem"]
+            pismo = (F["zelena"] if problem.startswith("✓") else
+                     F["cerveny_text"] if ("poškod" in problem or "prázdny" in problem or problem.startswith("✕"))
+                     else F["modry_text"])
         elif i < len(self.vysledky) and (self.vysledky[i].get("uz") or self.vysledky[i].get("video")):
             pismo = F["sivy"]
         if self.hra == i:
@@ -2260,13 +2400,69 @@ class Aplikacia(tk.Tk):
         pesniciek = int(volne / (FORMATY[index][4] * 3.8 * 1024 * 1024))   # priemerná pesnička ~3,8 min
         self.miesto.configure(text=f"Voľné {velkost(volne)}  ·  ešte asi {pesniciek} pesničiek")
 
+    # ----- kontrola a oprava kľúča
+    def skontroluj(self):
+        if self.kontroluje or not self.vysledky or self.rezim.get() != "kluc":
+            return
+        self.kontroluje = True
+        self.zastav_ukazku()
+        self.tl_oprav.pack_forget()
+        self.tl_kontrola.configure(text="Kontrolujem…")
+        for i, v in enumerate(self.vysledky):
+            v.pop("problem", None)
+            self.tabulka.set(str(i), "info", v["info"])
+            self.oznac_riadok(i)
+        threading.Thread(target=skontroluj_kluc, args=(list(self.vysledky), self.kolo, self.posta),
+                         daemon=True).start()
+
+    def problemy(self):
+        return [(i, v) for i, v in enumerate(self.vysledky)
+                if v.get("problem") and not v["problem"].startswith(("✓", "✕", "↻"))]
+
+    def ukaz_vysledok_kontroly(self):
+        zle = self.problemy()
+        poskodene = sum(1 for _, v in zle if "poškod" in v["problem"] or "prázdny" in v["problem"])
+        if not zle:
+            self.stav.configure(text=f"✓ Kľúč je v poriadku – {kusov(len(self.vysledky), 'pesnička', 'pesničky', 'pesničiek')}"
+                                     " bez problémov.", foreground=F["zelena"])
+            self.tl_oprav.pack_forget()
+            return
+        casti = [kusov(poskodene, "poškodená", "poškodené", "poškodených")] if poskodene else []
+        if len(zle) - poskodene:
+            casti.append(kusov(len(zle) - poskodene, "bez obalu/názvu", "bez obalu/názvu", "bez obalu/názvu"))
+        self.stav.configure(text="Našiel som: " + ", ".join(casti) + ".", foreground=F["cerveny_text"])
+        self.tl_oprav.configure(text=f"🛠 Opraviť problémy ({len(zle)})")
+        self.tl_oprav.pack(side="right", padx=(0, 18))
+
+    def oprav_problemy(self):
+        zle = self.problemy()
+        if not zle or self.kontroluje:
+            return
+        poskodene = sum(1 for _, v in zle if "poškod" in v["problem"] or "prázdny" in v["problem"])
+        text = "Doplním chýbajúce obaly a názvy podľa YouTube Music."
+        if poskodene:
+            text += f"\n{kusov(poskodene, 'Poškodený súbor', 'Poškodené súbory', 'Poškodených súborov')} stiahnem znova " \
+                    "a nahradím pod rovnakým menom."
+        if not messagebox.askyesno(NAZOV, text + "\n\nPokračovať?"):
+            return
+        self.kontroluje = True
+        self.tl_oprav.pack_forget()
+        for i, v in zle:
+            v["problem_povodny"] = v["problem"]
+            self.tabulka.set(str(i), "info", "opravujem…")
+        self.stav.configure(text="Opravujem…", foreground=F["sivy"])
+        threading.Thread(target=oprav_subory, args=(zle, self.ciel(), self.posta), daemon=True).start()
+
     def nacitaj_kluc(self):
         """Obsah záložky Na kľúči."""
         ciel = self.ciel()
         self.vysledky = subory_na_kluci(ciel)
         spolu = sum(os.path.getsize(v["cesta"]) for v in self.vysledky)
+        self.tl_oprav.pack_forget()
+        self.tl_kontrola.configure(text="🔍 Skontrolovať kľúč")
         if ciel:
-            self.suhrn_kluca.configure(text=f"{len(self.vysledky)} pesničiek  ·  {velkost(spolu)}  ·  {ciel}")
+            self.suhrn_kluca.configure(text=f"{kusov(len(self.vysledky), 'pesnička', 'pesničky', 'pesničiek')}"
+                                            f"  ·  {velkost(spolu)}  ·  {ciel}")
         else:
             self.suhrn_kluca.configure(text="")
         self.ukaz_vysledky()
@@ -2812,6 +3008,62 @@ class Aplikacia(tk.Tk):
                         self.stav.configure(text="♪ Našiel som pôvodnú nahrávku – je vybraná. "
                                                  "Video je pod ňou, keby si chcel jeho verziu.",
                                             foreground=F["sivy"])
+
+                elif druh == "kontrola":
+                    _, kolo, i, problemy, hotove, spolu = sprava
+                    if kolo != self.kolo or self.rezim.get() != "kluc" or i >= len(self.vysledky):
+                        continue
+                    self.tl_kontrola.configure(text=f"Kontrolujem {hotove}/{spolu}…")
+                    if problemy:
+                        v = self.vysledky[i]
+                        v["problem"] = ", ".join(problemy)
+                        self.tabulka.set(str(i), "info", "⚠ " + v["problem"])
+                        self.oznac_riadok(i)
+
+                elif druh == "kontrola_hotova":
+                    self.kontroluje = False
+                    self.tl_kontrola.configure(text="🔍 Skontrolovať znova")
+                    if sprava[1] == self.kolo and self.rezim.get() == "kluc":
+                        self.ukaz_vysledok_kontroly()
+
+                elif druh == "oprava":
+                    _, i, text = sprava
+                    if i < len(self.vysledky) and self.rezim.get() == "kluc":
+                        self.vysledky[i]["problem"] = text
+                        self.tabulka.set(str(i), "info", text)
+                        self.oznac_riadok(i)
+
+                elif druh == "oprava_stiahnut":
+                    _, i, polozka = sprava
+                    ciel = self.ciel()
+                    if ciel:
+                        index_formatu = next((k for k, f in enumerate(FORMATY)
+                                              if f[3] == polozka["nahradit"].rsplit(".", 1)[-1].lower()), 0)
+                        self.dalsie_id += 1
+                        self.fronta.put({"id": self.dalsie_id, "polozka": polozka, "ciel": ciel,
+                                         "format": index_formatu, "volby": dict(self.volby)})
+                        self.fronta_zoznam.append({"id": self.dalsie_id, "nazov": polozka["nazov"], "stav": "čaká",
+                                                   "farba": "sivy"})
+                        if not self.v_procese:
+                            self.vysledok_fronty = {"subory": 0, "chyby": []}
+                        self.v_procese += 1
+                        self.tl_zrus.pack(side="left", padx=(12, 0))
+                        if i < len(self.vysledky):
+                            self.vysledky[i]["problem"] = "↻ sťahujem znova"
+                            self.tabulka.set(str(i), "info", "↻ sťahujem znova")
+                            self.oznac_riadok(i)
+                        self.obnov_bocny()
+
+                elif druh == "oprava_hotova":
+                    self.kontroluje = False
+                    if self.rezim.get() == "kluc":
+                        ok = sum(1 for v in self.vysledky if (v.get("problem") or "").startswith("✓"))
+                        znova = sum(1 for v in self.vysledky if (v.get("problem") or "").startswith("↻"))
+                        zle = sum(1 for v in self.vysledky if (v.get("problem") or "").startswith("✕"))
+                        casti = [f"opravené {ok}"] + ([f"sťahujem znova {znova}"] if znova else []) + \
+                                ([f"nepodarilo sa {zle}"] if zle else [])
+                        self.stav.configure(text="🛠 " + ", ".join(casti) + ".",
+                                            foreground=F["cerveny_text"] if zle else F["zelena"])
 
                 elif druh == "pocet_skladieb":
                     _, kolo, i, pocet = sprava

@@ -2,7 +2,7 @@
 ; ponuka Štart, ikona na ploche, odinštalovanie cez Nastavenia -> Aplikácie.
 #define Nazov "YouTube na MP3"
 #ifndef Verzia
-  #define Verzia "1.6.0"
+  #define Verzia "1.7.0"
 #endif
 
 [Setup]
