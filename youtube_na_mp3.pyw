@@ -90,8 +90,14 @@ ZVUKOVE = (".mp3", ".m4a", ".flac", ".wav", ".wma", ".ogg", ".aac")
 
 REPO = "eduardo1345978/Youtube-to-MP3-lite"          # odtiaľto prichádzajú aktualizácie
 POVOLENE_STRANKY = ("youtube.com", "youtu.be")       # bezpečnosť: iné odkazy neberieme
-OBRAZOK = (64, 36)                                     # veľkosť náhľadu v zozname (16:9)
-SIROKE_OKNO = 1280                                     # od tejto šírky sa ukáže bočný panel
+OBRAZOK = (64, 36)                                     # veľkosť náhľadu v zozname (16:9), prepočíta sa podľa DPI
+DPI = 1.0                                              # zväčšenie obrazovky vo Windows (1.5 = 150 %)
+
+
+def px(n):
+    """Pixely podľa zväčšenia obrazovky: pri 150 % je 100 -> 150."""
+    return int(round(n * DPI))
+SIROKE_OKNO = 1280                                     # od tejto šírky (× DPI) sa ukáže bočný panel
 
 # Nastavenia rozšíreného režimu a ich predvolené hodnoty
 PREDVOLBY = {
@@ -594,6 +600,12 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True, cislo=0):
                     raise
                 zaznamy_yt = []
 
+        if albumy:
+            if zaznamy_music:
+                zaznamy_yt = []          # oficiálne albumy z YouTube Music stačia – žiadne playlisty od ľudí
+            else:
+                # záloha: oficiálne albumy (playlisty OLAK5uy_…) prednostne, ostatné za nimi
+                zaznamy_yt.sort(key=lambda e: 0 if "OLAK5uy_" in (e.get("url") or e.get("id") or "") else 1)
         vysledky, videne = [], set()
         for zaznamy, z_music in ((zaznamy_music, True), (zaznamy_yt, False)):
             for e in zaznamy:
@@ -833,10 +845,11 @@ def nacitaj_obrazky(polozky, kolo, posta):
                 vlakna.submit(jeden, i, p["obrazok"])
 
 
-def nacitaj_velky_obrazok(adresa, kolo, posta, rozmer=(272, 153)):
+def nacitaj_velky_obrazok(adresa, kolo, posta, rozmer=None):
     """Väčší obrázok do detailu v bočnom paneli."""
     if Image is None or not adresa:
         return
+    rozmer = rozmer or (px(272), px(153))
     try:
         adresa = adresa.replace("/mqdefault.jpg", "/hqdefault.jpg")
         obr = Image.open(BytesIO(stiahni_text(adresa, timeout=8))).convert("RGB")
@@ -1443,7 +1456,7 @@ def nastav_styl(okno, zvacsenie=1.0):
           indicatorforeground=[("selected", "white")])
 
     s.configure("Treeview", background=F["pozadie"], fieldbackground=F["pozadie"], foreground=F["text"],
-                rowheight=int(48 * zvacsenie), font="p_normal", borderwidth=0)
+                rowheight=px(48 * zvacsenie), font="p_normal", borderwidth=0)
     s.map("Treeview", background=[("selected", F["riadok_vybrany"])], foreground=[("selected", F["text"])])
 
     s.configure("Horizontal.TProgressbar", troughcolor=F["pozadie"], background=F["modra"],
@@ -1481,12 +1494,15 @@ class Aplikacia(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(NAZOV)
-        self.minsize(820, 620)
+        global DPI, OBRAZOK
+        DPI = max(1.0, self.winfo_fpixels("1i") / 96)          # 96 bodov na palec = 100 %
+        OBRAZOK = (px(64), px(36))
+        self.minsize(px(820), px(620))
         self.nastav_ikonu()
         self.report_callback_exception = self.neocakavana_chyba
 
         self.nastavenia = nacitaj_nastavenia()
-        self.geometry(self.nastavenia.get("okno") or "980x740")      # posledná veľkosť okna
+        self.geometry(self.nastavenia.get("okno") or f"{px(980)}x{px(740)}")      # posledná veľkosť okna
         if self.nastavenia.get("maximalizovane"):
             try:
                 self.state("zoomed")
@@ -1578,7 +1594,7 @@ class Aplikacia(tk.Tk):
     # =====================================================================
     def postav_okno(self):
         # bočný panel s ďalšími funkciami – ukáže sa len pri širokom okne (zmena_velkosti)
-        self.bocny = ttk.Frame(self, padding=(26, 26, 32, 22), width=330)
+        self.bocny = ttk.Frame(self, padding=(26, 26, 32, 22), width=px(330))
         self.bocny.pack_propagate(False)
         self.ciara_bocna = self.tk_prvok(tk.Frame(self, width=1), bg="okraj")
         self.postav_bocny()
@@ -1740,11 +1756,11 @@ class Aplikacia(tk.Tk):
         self.ram_zoznamu.pack(fill="both", expand=True, pady=(0, 14))
         self.tabulka = ttk.Treeview(self.ram_zoznamu, columns=("hraj", "vyber", "nazov", "kanal", "info"),
                                     show="tree", selectmode="none", height=4)
-        self.tabulka.column("#0", width=OBRAZOK[0] + 22, stretch=False, anchor="center")
+        self.tabulka.column("#0", width=OBRAZOK[0] + px(22), stretch=False, anchor="center")
         for stlpec, sirka, natiahni, zarovnaj in (
                 ("hraj", 40, False, "center"), ("vyber", 36, False, "center"),
                 ("nazov", 380, True, "w"), ("kanal", 190, False, "w"), ("info", 110, False, "e")):
-            self.tabulka.column(stlpec, width=sirka, minwidth=sirka if not natiahni else 200,
+            self.tabulka.column(stlpec, width=px(sirka), minwidth=px(sirka) if not natiahni else px(200),
                                 stretch=natiahni, anchor=zarovnaj)
         posuvnik = ttk.Scrollbar(self.ram_zoznamu, orient="vertical", command=self.tabulka.yview)
 
@@ -1972,7 +1988,7 @@ class Aplikacia(tk.Tk):
             self.riadok_hladania.pack_forget()
             self.riadok_kluca.pack(fill="x", pady=(20, 14), before=self.ram_zoznamu)
             self.tabulka.column("#0", width=0, minwidth=0)
-            self.tabulka.column("kanal", width=260)
+            self.tabulka.column("kanal", width=px(260))
             self.format_napis.pack_forget()
             self.menu_format.pack_forget()
             self.zastav_ukazku()
@@ -1980,8 +1996,8 @@ class Aplikacia(tk.Tk):
         else:
             self.riadok_kluca.pack_forget()
             self.riadok_hladania.pack(fill="x", pady=(20, 14), before=self.ram_zoznamu)
-            self.tabulka.column("#0", width=OBRAZOK[0] + 22, minwidth=OBRAZOK[0] + 22)
-            self.tabulka.column("kanal", width=190)
+            self.tabulka.column("#0", width=OBRAZOK[0] + px(22), minwidth=OBRAZOK[0] + px(22))
+            self.tabulka.column("kanal", width=px(190))
             if not self.format_napis.winfo_ismapped():
                 self.format_napis.pack(side="left", after=self.menu_kluc)
                 self.menu_format.pack(side="left", padx=(8, 0), after=self.format_napis)
@@ -2008,7 +2024,7 @@ class Aplikacia(tk.Tk):
     def nastav_pismo(self, zvacsenie):
         for meno, zakladna in VELKOSTI.items():
             self.pisma[meno].configure(size=round(zakladna * zvacsenie))
-        ttk.Style(self).configure("Treeview", rowheight=int(48 * zvacsenie))
+        ttk.Style(self).configure("Treeview", rowheight=px(48 * zvacsenie))
 
     def napoveda(self):
         """Sivá nápoveda v prázdnom poli."""
@@ -2067,8 +2083,8 @@ class Aplikacia(tk.Tk):
         self.aktivny = None
         je_kluc = self.rezim.get() == "kluc"
         # albumy majú dlhší popis ("Album 2001 · 13 skladieb ›") -> širší stĺpec
-        self.tabulka.column("info", width=255 if any(v.get("album") for v in self.vysledky) else
-                            240 if je_kluc else 110)                # na kľúči: "⚠ poškodený (neúplný)"
+        self.tabulka.column("info", width=px(265 if any(v.get("album") for v in self.vysledky) else
+                                             240 if je_kluc else 110))                # na kľúči: "⚠ poškodený (neúplný)"
         for i, v in enumerate(self.vysledky):
             self.tabulka.insert("", "end", iid=str(i), text="",
                                 image="" if je_kluc else self.prazdny_obrazok,
@@ -2964,7 +2980,7 @@ class Aplikacia(tk.Tk):
     def zmena_velkosti(self, udalost):
         if udalost.widget is not self:
             return                              # <Configure> chodí od každého prvku, chceme len okno
-        sirke = udalost.width >= SIROKE_OKNO
+        sirke = udalost.width >= px(SIROKE_OKNO)
         if sirke and not self.bocny_viditelny:
             self.bocny.pack(side="right", fill="y", before=self.obsah)
             self.ciara_bocna.pack(side="right", fill="y", pady=26, before=self.obsah)
@@ -2981,7 +2997,7 @@ class Aplikacia(tk.Tk):
         self.b_detail = ttk.Frame(b)
         self.b_detail_obr = self.tk_prvok(tk.Label(self.b_detail, bd=0))
         self.b_detail_obr.pack(anchor="w")
-        self.b_detail_nazov = ttk.Label(self.b_detail, text="", style="Detail.TLabel", wraplength=272, justify="left")
+        self.b_detail_nazov = ttk.Label(self.b_detail, text="", style="Detail.TLabel", wraplength=px(272), justify="left")
         self.b_detail_nazov.pack(anchor="w", pady=(10, 2))
         self.b_detail_kanal = ttk.Label(self.b_detail, text="", style="Odkaz.TLabel", cursor="hand2")
         self.b_detail_kanal.bind("<Button-1>", lambda e: self.aktivny is not None and
@@ -3159,8 +3175,8 @@ class Aplikacia(tk.Tk):
 
     def prazdny_detail(self):
         if not hasattr(self, "_prazdny_detail"):
-            self._prazdny_detail = tk.PhotoImage(width=272, height=153)
-        self._prazdny_detail.put(F["obrazok"], to=(0, 0, 272, 153))
+            self._prazdny_detail = tk.PhotoImage(width=px(272), height=px(153))
+        self._prazdny_detail.put(F["obrazok"], to=(0, 0, px(272), px(153)))
         return self._prazdny_detail
 
     # ----- obľúbení
