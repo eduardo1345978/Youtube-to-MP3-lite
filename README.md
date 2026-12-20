@@ -10,7 +10,10 @@ Veľké tlačidlá, nič zbytočné, všetko na jednom mieste.
 
 ## Čo vie
 
-- **Hľadanie pesničiek aj celých albumov** – alebo stačí vložiť odkaz z YouTube (aj bez `https://`).
+- **Hľadanie pesničiek aj celých albumov** – hľadá sa už počas písania (aj s preklepmi),
+  alebo stačí vložiť odkaz z YouTube (aj bez `https://`).
+- **Rozkliknutie albumu** – počet skladieb pri každom albume, po otvorení si vyberieš len tie, ktoré chceš.
+- **Stránka interpreta** – klik na interpreta ukáže jeho albumy a pesničky; ← Späť funguje ako v prehliadači.
 - **Pôvodné nahrávky, nie hudobné videá** – hľadá sa v YouTube Music (sekcie Songs a Albums),
   takže pesnička znie ako na albume, bez úvodov a scénok z videoklipov. Keď tam nič nie je,
   použije sa bežný YouTube a hudobné videá sú označené 🎬.
@@ -81,7 +84,9 @@ stačí **Ďalšie informácie → Spustiť aj tak**.
 | `←` `→` | ukážka o 10 s späť / dopredu |
 | `Ctrl+Enter` | stiahnuť (na záložke Na kľúči zmazať) |
 | `Ctrl+A` | vybrať všetko |
-| `Esc` | zastaviť ukážku / zrušiť výber |
+| `Esc` | zastaviť ukážku / zrušiť výber / späť |
+| `Backspace` | späť z albumu / interpreta |
+| dvojklik | otvoriť album |
 | `Ctrl+1` / `2` / `3` | Pesničky / Albumy / Na kľúči |
 | `Ctrl+D` | tmavý režim |
 | `Ctrl +` / `Ctrl −` | väčšie / menšie písmo |

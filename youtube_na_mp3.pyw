@@ -29,6 +29,7 @@ import logging.handlers
 import platform
 import tempfile
 import threading
+import time
 import subprocess
 import unicodedata
 import webbrowser
@@ -40,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.5.0"
+VERZIA = "1.6.0"
 
 try:
     import yt_dlp
@@ -53,10 +54,18 @@ except ImportError:
 
 # nepovinné súčasti – bez nich program beží, len bez ukážky / obrázkov
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
-try:
-    import pygame
-except ImportError:
-    pygame = None
+pygame = None                        # načíta sa až pri prvej ukážke – program tak rýchlejšie naštartuje
+
+
+def nacitaj_pygame():
+    global pygame
+    if pygame is None:
+        try:
+            import pygame as _pygame
+            pygame = _pygame
+        except ImportError:
+            return False
+    return True
 try:
     from PIL import Image, ImageTk
 except ImportError:
@@ -87,7 +96,7 @@ PREDVOLBY = {
     "priecinok": "Hudba",   # priečinok na kľúči
     "diakritika": True,     # odstrániť diakritiku z názvov súborov
     "cislovanie": True,     # 01, 02... pred skladbami albumu
-    "pocet": 20,            # počet výsledkov vyhľadávania
+    "pocet": 25,            # počet výsledkov vyhľadávania (z každého zdroja)
     "aktualizacie": True,   # pri štarte skontrolovať novú verziu na GitHube
     "ciste_nazvy": True,    # odstrániť "(Official Video)" a pod., zapísať interpreta a názov zvlášť
     "obal": True,           # vložiť obal (obrázok) do MP3/M4A/FLAC
@@ -102,7 +111,9 @@ SKRATKY = [
     ("←  →", "ukážka o 10 s späť / dopredu"),
     ("Ctrl+Enter", "stiahnuť (na záložke Na kľúči zmazať)"),
     ("Ctrl+A", "vybrať všetko"),
-    ("Esc", "zastaviť ukážku / zrušiť výber"),
+    ("Esc", "zastaviť ukážku / zrušiť výber / späť z albumu"),
+    ("Dvojklik", "otvoriť album (skladby)"),
+    ("Backspace", "späť (z albumu / interpreta)"),
     ("Ctrl+1 / 2 / 3", "Pesničky / Albumy / Na kľúči"),
     ("Ctrl+D", "tmavý režim"),
     ("Ctrl + / Ctrl -", "väčšie / menšie písmo"),
@@ -360,6 +371,19 @@ def cas(sekundy):
     return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
+def kusov(n, jeden, dva_styri, pat):
+    """Slovenské skloňovanie: kusov(1,'album','albumy','albumov') -> '1 album'."""
+    return f"{n} {jeden if n == 1 else dva_styri if 2 <= n <= 4 else pat}"
+
+
+def cas_na_sekundy(text):
+    """'3:34' -> 214"""
+    try:
+        return sum(int(c) * 60 ** k for k, c in enumerate(reversed(text.split(":"))))
+    except (ValueError, AttributeError):
+        return 0
+
+
 def velkost(bajty):
     for jednotka in ("B", "kB", "MB", "GB"):
         if bajty < 1024 or jednotka == "GB":
@@ -401,6 +425,8 @@ def co_uz_mame(priecinok):
 # ---------------------------------------------------------------------------
 def nahlad_z(e):
     """Adresa malého obrázka pre výsledok vyhľadávania."""
+    if e.get("thumbnails") and "googleusercontent" in (e["thumbnails"][-1].get("url") or ""):
+        return re.sub(r"=w\d+-h\d+", "=w544-h544", e["thumbnails"][-1]["url"])   # obal z YouTube Music
     if e.get("ie_key") == "Youtube" or (e.get("id") and len(e.get("id", "")) == 11):
         return f"https://i.ytimg.com/vi/{e['id']}/mqdefault.jpg"
     obrazky = e.get("thumbnails") or []
@@ -415,65 +441,173 @@ def _hladaj_raz(adresa, pocet):
         return [e for e in (ydl.extract_info(adresa, download=False).get("entries") or []) if e]
 
 
-def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True):
+# --- YouTube Music: vlastné čítanie výsledkov (yt-dlp pri albumoch nevracia názvy) ---
+_YTM_FILTRE = {"songs": "EgWKAQIIAWoKEAoQAxAEEAkQBQ==", "albums": "EgWKAQIYAWoKEAoQAxAEEAkQBQ=="}
+
+
+def _texty(stlpec):
+    """Texty z jedného stĺpca riadku YouTube Music (napr. ['Aphex Twin', ' • ', 'Drukqs', ' • ', '2001'])."""
+    runs = (stlpec.get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {}).get("runs") or [])
+    return [r.get("text", "") for r in runs]
+
+
+def ytm_hladaj(hladane, sekcia, pocet=25):
     """
-    YouTube Music (#songs / #albums) vracia pôvodné albumové nahrávky – bez úvodov a scénok
-    z hudobných videí. Keď nič nenájde (alebo je vypnuté), hľadá sa na bežnom YouTube.
+    Pýta sa priamo rozhrania YouTube Music (to isté, čo používa jeho stránka) a vráti
+    záznamy v rovnakom tvare ako yt-dlp: title, artists, id/url, duration, thumbnails.
     """
+    telo = {"context": {"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20251201.01.00",
+                                   "hl": "sk", "gl": "SK"}},
+            "query": hladane, "params": _YTM_FILTRE[sekcia]}
+    poziadavka = urllib.request.Request(
+        "https://music.youtube.com/youtubei/v1/search?prettyPrint=false", data=json.dumps(telo).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0",
+                 "Origin": "https://music.youtube.com", "Referer": "https://music.youtube.com/"})
+    with urllib.request.urlopen(poziadavka, timeout=15) as r:
+        data = json.loads(r.read())
+
+    # všetky riadky výsledkov kdekoľvek v odpovedi
+    riadky = []
+
+    def prejdi(x):                                  # rekurzia: zachová poradie ako na stránke
+        if isinstance(x, dict):
+            if "musicResponsiveListItemRenderer" in x:
+                riadky.append(x["musicResponsiveListItemRenderer"])
+            else:
+                for hodnota in x.values():
+                    prejdi(hodnota)
+        elif isinstance(x, list):
+            for hodnota in x:
+                prejdi(hodnota)
+    prejdi(data)
+
+    vysledky = []
+    for r in riadky:
+        stlpce = r.get("flexColumns") or []
+        if not stlpce:
+            continue
+        nazov = "".join(_texty(stlpce[0])).strip()
+        detail = [t.strip() for t in (_texty(stlpce[1]) if len(stlpce) > 1 else []) if t.strip() not in ("", "•")]
+        obrazky = (r.get("thumbnail", {}).get("musicThumbnailRenderer", {}).get("thumbnail", {})
+                   .get("thumbnails") or [])
+        if not nazov:
+            continue
+        zaznam = {"title": nazov, "thumbnails": obrazky}
+        if sekcia == "songs":
+            video_id = (r.get("playlistItemData") or {}).get("videoId")
+            if not video_id:
+                continue
+            # detail: [Interpret, Album, 3:34] (niekedy na začiatku "Song"/"Skladba")
+            if detail and detail[0].lower() in ("song", "skladba", "pieseň"):
+                detail = detail[1:]
+            dlzka = next((t for t in reversed(detail) if re.fullmatch(r"\d+:\d\d(:\d\d)?", t)), None)
+            zaznam.update({"id": video_id, "artists": detail[:1], "album": detail[1] if len(detail) > 2 else None,
+                           "duration": sum(int(c) * 60 ** k for k, c in enumerate(reversed(dlzka.split(":"))))
+                           if dlzka else None})
+        else:
+            browse = (r.get("navigationEndpoint", {}).get("browseEndpoint", {}).get("browseId")) or ""
+            if not browse.startswith("MPRE"):
+                continue
+            # detail: [Album / EP / Singel, Interpret, 2001]
+            typ = detail[0] if detail else "Album"
+            interpret = detail[1] if len(detail) > 1 else ""
+            rok = next((t for t in detail if re.fullmatch(r"\d{4}", t)), "")
+            zaznam.update({"url": f"https://music.youtube.com/browse/{browse}", "artists": [interpret] if interpret else [],
+                           "channel": interpret, "typ": typ, "rok": rok})
+        vysledky.append(zaznam)
+        if len(vysledky) >= pocet:
+            break
+    return vysledky
+
+
+def _polozka_z(e, albumy, z_music):
+    """Jeden výsledok vyhľadávania -> riadok do zoznamu (alebo None)."""
+    if albumy:
+        odkaz = e.get("url") or ""
+        if not odkaz or (not z_music and "list=" not in odkaz):
+            return None
+        pocet_skladieb = e.get("playlist_count")
+        info_text = (kusov(pocet_skladieb, "skladba", "skladby", "skladieb") if pocet_skladieb else
+                     " ".join(x for x in (e.get("typ"), e.get("rok")) if x) or "album")
+        if not e.get("title"):
+            return None                               # bez názvu je riadok nepoužiteľný
+    else:
+        if not e.get("id") or not e.get("title"):
+            return None
+        odkaz = f"https://www.youtube.com/watch?v={e['id']}"
+        info_text = cas(e.get("duration"))
+    kanal = e.get("channel") or e.get("uploader") or ", ".join(e.get("artists") or []) or ""
+    nazov = e.get("title") or "?"
+    interpreti = (e.get("artists") or [None])[0] or (e.get("artist") or "").split(",")[0].strip()
+    if z_music and not albumy and interpreti and " - " not in nazov:
+        nazov = f"{interpreti} - {nazov}"            # YouTube Music dáva len názov skladby
+    return {
+        "nazov": nazov,
+        "kanal": "♪ " + kanal if z_music and kanal else kanal,
+        "info": info_text,
+        "odkaz": odkaz,
+        "album": albumy,
+        "obrazok": nahlad_z(e),
+        "pozretia": e.get("view_count"),
+        # z bežného YouTube: upozorníme, keď to vyzerá na hudobné video
+        "video": (not z_music and not albumy and
+                  bool(re.search(r"official (music )?video|music video|videoklip|\(video\)|\[video\]",
+                                 e.get("title") or "", re.I))),
+    }
+
+
+def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True, cislo=0):
+    """
+    Hľadá naraz v YouTube Music (pôvodné nahrávky / oficiálne albumy) aj na bežnom YouTube
+    (aby bolo výsledkov dosť). Pôvodné nahrávky idú hore, z YouTube sa pridá len to, čo tam ešte nie je.
+    cislo = poradové číslo hľadania – okno zahodí výsledky starších hľadaní.
+    """
+    from concurrent.futures import ThreadPoolExecutor
     try:
         q = quote_plus(hladane)
-        zaznamy, z_music = [], False
-        if youtube_music:
+        adresa_yt = (f"https://www.youtube.com/results?search_query={q}&sp=EgIQAw%253D%253D" if albumy
+                     else f"ytsearch{pocet}:{hladane}")
+        adresa_music = f"https://music.youtube.com/search?q={q}#{'albums' if albumy else 'songs'}"
+        with ThreadPoolExecutor(2) as vlakna:              # obe hľadania bežia súčasne
+            buduce_yt = vlakna.submit(_hladaj_raz, adresa_yt, pocet)
+            buduce_music = (vlakna.submit(ytm_hladaj, hladane, "albums" if albumy else "songs", pocet)
+                            if youtube_music else None)
+            zaznamy_music = []
+            if buduce_music:
+                try:
+                    zaznamy_music = buduce_music.result()
+                except Exception:
+                    log.info("YouTube Music (vlastné čítanie) zlyhalo", exc_info=True)
+                if not zaznamy_music:                     # záloha: yt-dlp
+                    try:
+                        zaznamy_music = [e for e in _hladaj_raz(adresa_music, pocet) if e.get("title")]
+                    except Exception:
+                        log.info("YouTube Music cez yt-dlp zlyhalo", exc_info=True)
             try:
-                zaznamy = _hladaj_raz(f"https://music.youtube.com/search?q={q}#{'albums' if albumy else 'songs'}", pocet)
-                z_music = bool(zaznamy)
+                zaznamy_yt = buduce_yt.result()
             except Exception:
-                log.info("YouTube Music hľadanie zlyhalo, skúšam bežný YouTube", exc_info=True)
-        if not zaznamy:
-            # bežný YouTube; pri albumoch filter "Playlisty"
-            adresa = (f"https://www.youtube.com/results?search_query={q}&sp=EgIQAw%253D%253D" if albumy
-                      else f"ytsearch{pocet}:{hladane}")
-            zaznamy = _hladaj_raz(adresa, pocet)
+                if not zaznamy_music:
+                    raise
+                zaznamy_yt = []
 
-        vysledky = []
-        for e in zaznamy:
-            if albumy:
-                odkaz = e.get("url") or ""
-                if not z_music and "list=" not in odkaz:
+        vysledky, videne = [], set()
+        for zaznamy, z_music in ((zaznamy_music, True), (zaznamy_yt, False)):
+            for e in zaznamy:
+                v = _polozka_z(e, albumy, z_music)
+                if not v:
                     continue
-                if not odkaz:
+                kluc = _zaklad(cisty_nazov(v["nazov"]))       # rovnaká pesnička z oboch zdrojov len raz
+                if kluc in videne:
                     continue
-                pocet_skladieb = e.get("playlist_count")
-                info_text = f"{pocet_skladieb} skladieb" if pocet_skladieb else "album"
-            else:
-                if not e.get("id"):
-                    continue
-                odkaz = f"https://www.youtube.com/watch?v={e['id']}"
-                info_text = cas(e.get("duration"))
-            kanal = e.get("channel") or e.get("uploader") or ", ".join(e.get("artists") or []) or ""
-            nazov = e.get("title") or "?"
-            interpreti = (e.get("artists") or [None])[0] or (e.get("artist") or "").split(",")[0].strip()
-            if z_music and not albumy and interpreti and " - " not in nazov:
-                nazov = f"{interpreti} - {nazov}"            # YouTube Music dáva len názov skladby
-            vysledky.append({
-                "nazov": nazov,
-                "kanal": kanal,
-                "info": info_text,
-                "odkaz": odkaz,
-                "album": albumy,
-                "obrazok": nahlad_z(e),
-                "pozretia": e.get("view_count"),
-                # z bežného YouTube: upozorníme, keď to vyzerá na hudobné video
-                "video": (not z_music and not albumy and
-                          bool(re.search(r"official (music )?video|music video|videoklip|\(video\)|\[video\]",
-                                         e.get("title") or "", re.I))),
-            })
-        log.info("Hľadanie %r (%s, %s): %d výsledkov", hladane, "albumy" if albumy else "pesničky",
-                 "YouTube Music" if z_music else "YouTube", len(vysledky))
-        posta.put(("vysledky", hladane, vysledky, z_music))
+                videne.add(kluc)
+                vysledky.append(v)
+        z_music = bool(zaznamy_music)
+        log.info("Hľadanie %r (%s): %d z YouTube Music + %d spolu", hladane,
+                 "albumy" if albumy else "pesničky", len(zaznamy_music), len(vysledky))
+        posta.put(("vysledky", hladane, vysledky, z_music, cislo))
     except Exception as chyba:
         log.exception("Vyhľadávanie %r zlyhalo", hladane)
-        posta.put(("chyba", f"Vyhľadávanie nefunguje:\n{chyba}"))
+        posta.put(("chyba", f"Vyhľadávanie nefunguje:\n{chyba}", cislo))
 
 
 def _porovnaj(text):
@@ -503,7 +637,13 @@ def najdi_povodnu_nahravku(info):
     if not skladba:
         return None
     hladane = f"{interpret} {skladba}".strip()
-    kandidati = _hladaj_raz(f"https://music.youtube.com/search?q={quote_plus(hladane)}#songs", 5)
+    try:
+        kandidati = ytm_hladaj(hladane, "songs", 5)
+    except Exception:
+        kandidati = []
+    if not kandidati:
+        kandidati = [k for k in _hladaj_raz(f"https://music.youtube.com/search?q={quote_plus(hladane)}#songs", 5)
+                     if k.get("title")]
     najlepsi, skore = None, 0.0
     for k in kandidati:
         if not k.get("id") or k["id"] == info.get("id"):
@@ -536,7 +676,7 @@ def najdi_povodnu_nahravku(info):
     }
 
 
-def nacitaj_odkaz(odkaz, posta, youtube_music=True):
+def nacitaj_odkaz(odkaz, posta, youtube_music=True, cislo=0):
     """
     Zistí názov, kanál a dĺžku vloženého odkazu (pesnička alebo playlist/album).
     Pri videu skúsi nájsť aj pôvodnú nahrávku z YouTube Music a dá ju na prvé miesto.
@@ -549,7 +689,7 @@ def nacitaj_odkaz(odkaz, posta, youtube_music=True):
         album = info.get("_type") == "playlist"
         if album:
             pocet = info.get("playlist_count") or len([e for e in info.get("entries") or [] if e])
-            info_text = f"{pocet} skladieb" if pocet else "album"
+            info_text = kusov(pocet, "skladba", "skladby", "skladieb") if pocet else "album"
         else:
             info_text = cas(info.get("duration"))
         polozka = {
@@ -571,32 +711,122 @@ def nacitaj_odkaz(odkaz, posta, youtube_music=True):
             if povodna:
                 polozka["video"] = True
                 polozky = [povodna, polozka]
-        posta.put(("odkaz", polozky))
+        posta.put(("odkaz", polozky, cislo))
     except Exception as chyba:
         log.exception("Odkaz %s sa nedal otvoriť", odkaz)
-        posta.put(("chyba", f"Tento odkaz sa nedá otvoriť:\n{chyba}"))
+        posta.put(("chyba", f"Tento odkaz sa nedá otvoriť:\n{chyba}", cislo))
+
+
+_PAMAT_ALBUMOV = {}                 # odkaz -> (info, skladby); albumy sa nemenia, netreba ich sťahovať znova
+
+
+def _info_albumu(odkaz):
+    """Zoznam skladieb albumu (rýchlo, bez sťahovania). Druhýkrát z pamäte."""
+    if odkaz in _PAMAT_ALBUMOV:
+        return _PAMAT_ALBUMOV[odkaz]
+    n = zakladne_nastavenia()
+    n["extract_flat"] = "in_playlist"
+    with yt_dlp.YoutubeDL(n) as ydl:
+        info = ydl.extract_info(odkaz, download=False)
+    vysledok = (info, [e for e in (info.get("entries") or []) if e and e.get("id")])
+    _PAMAT_ALBUMOV[odkaz] = vysledok
+    return vysledok
+
+
+def nacitaj_pocty_skladieb(albumy, kolo, posta):
+    """Na pozadí zistí, koľko skladieb má každý album (4 naraz)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def jeden(i, odkaz):
+        try:
+            _, skladby = _info_albumu(odkaz)
+            posta.put(("pocet_skladieb", kolo, i, len(skladby)))
+        except Exception:
+            pass
+    with ThreadPoolExecutor(4) as vlakna:
+        for i, a in enumerate(albumy):
+            if a.get("album"):
+                vlakna.submit(jeden, i, a["odkaz"])
+
+
+def nacitaj_skladby_albumu(album, posta, cislo):
+    """Otvorenie albumu: skladby ako samostatné riadky, aby si z nich dalo vybrať."""
+    try:
+        info, skladby = _info_albumu(album["odkaz"])
+        interpret = (album.get("kanal") or "").lstrip("♪ ").strip()
+        nazov_albumu = re.sub(r"^(Album|EP|Single|Singel)\s*[-–]\s*", "", album.get("nazov") or info.get("title") or "")
+        polozky = []
+        for c, e in enumerate(skladby, start=1):
+            nazov = e.get("title") or "?"
+            kto = interpret or re.sub(r"\s*- Topic$", "", e.get("channel") or e.get("uploader") or "")
+            if kto and " - " not in nazov:
+                nazov = f"{kto} - {nazov}"
+            polozky.append({
+                "nazov": nazov, "kanal": f"{c}.", "info": cas(e.get("duration")),
+                "odkaz": f"https://www.youtube.com/watch?v={e['id']}", "album": False,
+                "obrazok": nahlad_z(e), "album_nazov": nazov_albumu, "cislo": c,
+            })
+        posta.put(("skladby_albumu", album, polozky, cislo))
+    except Exception as chyba:
+        log.exception("Album %s sa nedal otvoriť", album.get("odkaz"))
+        posta.put(("chyba", f"Album sa nedal otvoriť:\n{chyba}", cislo))
+
+
+def nacitaj_interpreta(meno, posta, cislo, pocet=25):
+    """Stránka interpreta: jeho albumy (z YouTube Music) a pesničky. Bežný YouTube ako záloha."""
+    from concurrent.futures import ThreadPoolExecutor
+    from difflib import SequenceMatcher
+
+    def je_on(kto):
+        return bool(kto) and SequenceMatcher(None, _porovnaj(meno), _porovnaj(kto)).ratio() >= 0.8
+
+    try:
+        with ThreadPoolExecutor(2) as vlakna:
+            b_albumy = vlakna.submit(ytm_hladaj, meno, "albums", pocet)
+            b_piesne = vlakna.submit(ytm_hladaj, meno, "songs", pocet)
+            try:
+                albumy = [e for e in b_albumy.result() if je_on((e.get("artists") or [""])[0])]
+            except Exception:
+                albumy = []
+            try:
+                piesne = [e for e in b_piesne.result() if je_on((e.get("artists") or [""])[0])]
+            except Exception:
+                piesne = []
+        polozky = [v for v in (_polozka_z(e, True, True) for e in albumy) if v]
+        polozky += [v for v in (_polozka_z(e, False, True) for e in piesne) if v]
+        if not piesne:                                      # záloha: bežný YouTube
+            for e in _hladaj_raz(f"ytsearch{pocet}:{meno}", pocet):
+                v = _polozka_z(e, False, False)
+                if v and not any(_zaklad(cisty_nazov(v["nazov"])) == _zaklad(cisty_nazov(x["nazov"])) for x in polozky):
+                    polozky.append(v)
+        log.info("Interpret %r: %d albumov, %d pesničiek", meno, len(albumy), len(polozky) - len(albumy))
+        posta.put(("interpret", meno, polozky, len(albumy), cislo))
+    except Exception as chyba:
+        log.exception("Interpret %r sa nedal načítať", meno)
+        posta.put(("chyba", f"Interpreta sa nepodarilo načítať:\n{chyba}", cislo))
 
 
 def nacitaj_obrazky(polozky, kolo, posta):
-    """Stiahne náhľady a zmenší ich. PhotoImage sa robí až v hlavnom vlákne."""
+    """Stiahne náhľady (6 naraz) a zmenší ich. PhotoImage sa robí až v hlavnom vlákne."""
     if Image is None:
         return
-    for i, p in enumerate(polozky):
-        adresa = p.get("obrazok")
-        if not adresa:
-            continue
+    from concurrent.futures import ThreadPoolExecutor
+
+    def jeden(i, adresa):
         try:
-            with urllib.request.urlopen(adresa, timeout=8) as r:
-                obr = Image.open(BytesIO(r.read())).convert("RGB")
+            obr = Image.open(BytesIO(stiahni_text(adresa, timeout=8))).convert("RGB")
             s, v = obr.size                     # orežeme na 16:9 a zmenšíme
             nova_v = int(s * OBRAZOK[1] / OBRAZOK[0])
             if nova_v < v:
                 hore = (v - nova_v) // 2
                 obr = obr.crop((0, hore, s, hore + nova_v))
-            obr = obr.resize(OBRAZOK, Image.LANCZOS)
-            posta.put(("obrazok", kolo, i, obr))
+            posta.put(("obrazok", kolo, i, obr.resize(OBRAZOK, Image.LANCZOS)))
         except Exception:
             pass
+    with ThreadPoolExecutor(6) as vlakna:
+        for i, p in enumerate(polozky):
+            if p.get("obrazok"):
+                vlakna.submit(jeden, i, p["obrazok"])
 
 
 def nacitaj_velky_obrazok(adresa, kolo, posta, rozmer=(272, 153)):
@@ -671,6 +901,7 @@ def stiahni_polozku(uloha, posta, zrus):
     polozka, cielovy_priecinok, volby = uloha["polozka"], uloha["ciel"], uloha["volby"]
     _, kodek, kvalita, pripona, _ = FORMATY[uloha["format"]]
     docasny = tempfile.mkdtemp(prefix="yt_mp3_")
+    posledne = {"percent": -1}
 
     def pri_stahovani(d):
         if zrus.is_set():
@@ -682,6 +913,9 @@ def stiahni_polozku(uloha, posta, zrus):
         if d["status"] == "downloading":
             spolu = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             percent = int(d.get("downloaded_bytes", 0) * 100 / spolu) if spolu else 0
+            if percent == posledne["percent"]:
+                return                                 # bez zmeny – okno zbytočne neprekresľujeme
+            posledne["percent"] = percent
             posta.put(("priebeh", f"{info.get('title', '')}{poradie}", percent))
         elif d["status"] == "finished":
             posta.put(("priebeh", f"Upravujem zvuk{poradie}", 100))
@@ -723,12 +957,17 @@ def stiahni_polozku(uloha, posta, zrus):
         je_album = info.get("_type") == "playlist"
         ciel = cielovy_priecinok
         if je_album:
-            ciel = os.path.join(cielovy_priecinok, ciste_meno(info.get("title", "Album"), volby["diakritika"]))
+            nazov_priecinka = re.sub(r"^(Album|EP|Single|Singel)\s*[-–]\s*", "", info.get("title") or "Album")
+            ciel = os.path.join(cielovy_priecinok, ciste_meno(nazov_priecinka, volby["diakritika"]))
         os.makedirs(ciel, exist_ok=True)
 
         ulozene = 0
         pesnicky = [e for e in (info.get("entries") or [info]) if e]
-        nazov_albumu = cisty_nazov(info.get("title", "")) if je_album else None
+        nazov_albumu = re.sub(r"^(Album|EP|Single|Singel)\s*[-–]\s*", "", cisty_nazov(info.get("title", ""))) \
+            if je_album else polozka.get("album_nazov")
+        if not je_album and polozka.get("album_nazov"):     # jedna skladba vybraná z otvoreného albumu
+            ciel = os.path.join(cielovy_priecinok, ciste_meno(polozka["album_nazov"], volby["diakritika"]))
+            os.makedirs(ciel, exist_ok=True)
         for i, p in enumerate(pesnicky, start=1):
             subor = os.path.join(docasny, f"{p['id']}.{pripona}")
             if not os.path.exists(subor):
@@ -746,12 +985,15 @@ def stiahni_polozku(uloha, posta, zrus):
                                None)
                 obal = priprav_obal(obrazok) if volby.get("obal", True) else None
                 if volby.get("ciste_nazvy", True) or obal:
-                    zapis_znacky(subor, pripona, interpret, skladba, nazov_albumu, i if je_album else None, obal)
+                    zapis_znacky(subor, pripona, interpret, skladba, nazov_albumu,
+                                 i if je_album else polozka.get("cislo"), obal)
             except Exception:
                 log.warning("Značky/obal pre %s sa nepodarilo zapísať", nazov, exc_info=True)
             meno = ciste_meno(nazov, volby["diakritika"])
             if je_album and volby["cislovanie"]:
                 meno = f"{i:02d} {meno}"     # 01, 02... aby hrali v poradí
+            elif polozka.get("cislo") and volby["cislovanie"]:
+                meno = f"{polozka['cislo']:02d} {meno}"
             shutil.move(subor, volne_meno(ciel, meno, pripona))
             ulozene += 1
         if ulozene == 0:
@@ -1041,6 +1283,7 @@ class Aplikacia(tk.Tk):
         self.tk_prvky = []                 # obyčajné tk prvky, ktoré treba prefarbiť pri zmene režimu
         self.rozsirene_okno = None
         self.bocny_viditelny = False
+        self.pamat_hladania = {}           # (text, záložka, YT Music) -> (čas, výsledky, z_music)
         self.fronta_zoznam = []            # pre bočný panel: [{"id", "nazov", "stav", "farba"}]
         self.dalsie_id = 0
         self.disk = None                   # (celkom, pouzite, volne) pre bočný panel
@@ -1159,7 +1402,9 @@ class Aplikacia(tk.Tk):
         self.prehrava_nazov.pack(side="left", padx=(4, 12))
         self.posuvnik_cas = ttk.Scale(self.prehravac_ram, from_=0, to=100, orient="horizontal", takefocus=False)
         self.posuvnik_cas.pack(side="left", fill="x", expand=True)
-        self.posuvnik_cas.bind("<ButtonPress-1>", lambda e: setattr(self, "tahame", True))
+        # kliknutie kamkoľvek do lišty skočí na to miesto, ťahanie posúva plynulo
+        self.posuvnik_cas.bind("<ButtonPress-1>", self.posuvnik_klik)
+        self.posuvnik_cas.bind("<B1-Motion>", self.posuvnik_klik)
         self.posuvnik_cas.bind("<ButtonRelease-1>", self.posun_ukazku)
         self.cas_napis = ttk.Label(self.prehravac_ram, text="0:00 / 0:00", style="Maly.TLabel")
         self.cas_napis.pack(side="left", padx=(12, 12))
@@ -1210,9 +1455,10 @@ class Aplikacia(tk.Tk):
         self.pole.pack(side="left", fill="x", expand=True)
         self.pole.bind("<Return>", lambda e: self.hladaj())
         self.pole.bind("<<ComboboxSelected>>", lambda e: (self.napoveda(), self.hladaj()))
-        self.pole.bind("<KeyRelease>", lambda e: self.napoveda())
-        self.pole.bind("<<Paste>>", lambda e: self.after(10, self.napoveda))
+        self.pole.bind("<KeyRelease>", self.pise)
+        self.pole.bind("<<Paste>>", lambda e: self.after(10, lambda: self.pise(None)))
         self.pole.bind("<Down>", self.zo_pola_do_zoznamu)
+        self.pole.bind("<Button-3>", self.menu_pola)
         self.napoveda_text = self.tk_prvok(tk.Label(self.riadok_hladania, font="p_pole", cursor="xterm"),
                                            fg="napoveda")
         self.napoveda_text.bind("<Button-1>", lambda e: self.pole.focus())
@@ -1226,6 +1472,23 @@ class Aplikacia(tk.Tk):
         self.suhrn_kluca.pack(side="left")
 
         # ----- zoznam
+        # lišta otvoreného albumu: ← Albumy · Drukqs · Aphex Twin · 30 skladieb · Vybrať všetky
+        self.album_lista = ttk.Frame(obsah)
+        self.album_spat = ttk.Label(self.album_lista, text="← Späť", style="Odkaz.TLabel", cursor="hand2")
+        self.album_spat.pack(side="left")
+        self.album_spat.bind("<Button-1>", lambda e: self.zatvor_album())
+        self.album_nadpis = ttk.Label(self.album_lista, text="", style="Hrube.TLabel")
+        self.album_nadpis.pack(side="left", padx=(16, 8))
+        self.album_popis = ttk.Label(self.album_lista, text="", style="Maly.TLabel")
+        self.album_popis.pack(side="left")
+        self.album_vsetky = vsetky = ttk.Label(self.album_lista, text="Vybrať všetky", style="Odkaz.TLabel",
+                                               cursor="hand2")
+        vsetky.pack(side="right")
+        vsetky.bind("<Button-1>", lambda e: self.vyber_vsetko(None))
+        self.otvoreny_album = None
+        self.pohlad = None                 # None = výsledky hľadania, "album", "interpret"
+        self.zasobnik = []                 # predchádzajúce zoznamy (na tlačidlo Späť)
+
         self.ram_zoznamu = ttk.Frame(obsah)
         self.ram_zoznamu.pack(fill="both", expand=True, pady=(0, 14))
         self.tabulka = ttk.Treeview(self.ram_zoznamu, columns=("hraj", "vyber", "nazov", "kanal", "info"),
@@ -1248,17 +1511,21 @@ class Aplikacia(tk.Tk):
         self.tabulka.pack(side="left", fill="both", expand=True)
         self.tabulka.bind("<ButtonRelease-1>", self.klik_v_zozname)
         self.tabulka.bind("<Button-3>", self.prave_tlacidlo)
+        self.tabulka.bind("<Double-Button-1>", self.dvojklik)
         self.tabulka.bind("<Motion>", self.kurzor_nad_zoznamom)
 
         self.prazdny = ttk.Label(self.tabulka, text="", style="Maly.TLabel")
 
         self.menu = tk.Menu(self, tearoff=False, font="p_maly", relief="flat", borderwidth=0)
         self.menu.add_command(label="Otvoriť na YouTube", command=self.otvor_youtube)
+        self.menu.add_command(label="Zobraziť interpreta",
+                              command=lambda: self.otvor_interpreta(self.interpret(self.vysledky[self.menu_riadok])))
         self.menu.add_command(label="☆ Pridať/odobrať interpreta z obľúbených",
                               command=lambda: self.prepni_oblubeny(self.interpret(self.vysledky[self.menu_riadok]))
                               if self.interpret(self.vysledky[self.menu_riadok]) else None)
 
-        self.prepni_rezim("pesnicky")
+        self.prepni_rezim(self.nastavenia.get("zalozka") if self.nastavenia.get("zalozka") in ("pesnicky", "albumy")
+                          else "pesnicky")
 
     # =====================================================================
     # Farby (svetlý / tmavý režim)
@@ -1315,6 +1582,7 @@ class Aplikacia(tk.Tk):
         b("<Control-Shift-R>", lambda e: self.otvor_rozsirene())
         b("<Control-Shift-r>", lambda e: self.otvor_rozsirene())
         b("<Escape>", self.escape)
+        b("<BackSpace>", lambda e: self.v_zozname(e, self.zatvor_album))
         # tieto platia, len keď sa nepíše do poľa
         b("<Up>", lambda e: self.v_zozname(e, lambda: self.posun_aktivny(-1)))
         b("<Down>", lambda e: self.v_zozname(e, lambda: self.posun_aktivny(+1)))
@@ -1386,6 +1654,8 @@ class Aplikacia(tk.Tk):
             self.cela_obrazovka()
         elif self.hra is not None:
             self.zastav_ukazku()
+        elif self.pohlad is not None and not self.vybrane:
+            self.zatvor_album()
         elif self.vybrane:
             for i in list(self.vybrane):
                 self.prepni(str(i))
@@ -1400,6 +1670,9 @@ class Aplikacia(tk.Tk):
     # =====================================================================
     def prepni_rezim(self, hodnota, ponechat=False):
         predosly = self.rezim.get()
+        if hodnota in ("pesnicky", "albumy") and self.nastavenia.get("zalozka") != hodnota and not ponechat:
+            self.nastavenia["zalozka"] = hodnota
+            uloz_nastavenia(self.nastavenia)
         self.rezim.set(hodnota)
         for h, (napis, ciara) in self.zalozky.items():
             aktivna = h == hodnota
@@ -1409,6 +1682,7 @@ class Aplikacia(tk.Tk):
             return
 
         if hodnota == "kluc":
+            self.zatvor_album(obnov=False)
             self.riadok_hladania.pack_forget()
             self.riadok_kluca.pack(fill="x", pady=(20, 14), before=self.ram_zoznamu)
             self.tabulka.column("#0", width=0, minwidth=0)
@@ -1426,6 +1700,7 @@ class Aplikacia(tk.Tk):
                 self.format_napis.pack(side="left", after=self.menu_kluc)
                 self.menu_format.pack(side="left", padx=(8, 0), after=self.format_napis)
             if predosly != hodnota:
+                self.zatvor_album(obnov=False)
                 self.vysledky = []          # pri zmene záložky začíname s prázdnym zoznamom
                 self.ukaz_vysledky()
             self.ukaz_prazdny()
@@ -1467,6 +1742,28 @@ class Aplikacia(tk.Tk):
         uloz_nastavenia(self.nastavenia)
         self.obnov_bocny()
 
+    def zmaz_z_historie(self, text):
+        """Vymaže jedno hľadanie (alebo všetky, keď text je None)."""
+        if text is None:
+            if not messagebox.askyesno(NAZOV, "Vymazať celú históriu hľadania?"):
+                return
+            self.nastavenia["historia"] = []
+        else:
+            self.nastavenia["historia"] = [h for h in self.nastavenia.get("historia", []) if h != text]
+        uloz_nastavenia(self.nastavenia)
+        self.pole.configure(values=self.nastavenia["historia"])
+        self.obnov_bocny()
+
+    def menu_pola(self, udalost):
+        menu = tk.Menu(self, tearoff=False, font="p_maly", bg=F["pozadie"], fg=F["text"],
+                       activebackground=F["modra"], activeforeground="white")
+        menu.add_command(label="Vložiť", command=lambda: (self.pole.event_generate("<<Paste>>")))
+        menu.add_command(label="Vymazať pole", command=lambda: (self.pole.delete(0, "end"), self.napoveda()))
+        menu.add_separator()
+        menu.add_command(label="Vymazať históriu hľadania", command=lambda: self.zmaz_z_historie(None),
+                         state="normal" if self.nastavenia.get("historia") else "disabled")
+        menu.tk_popup(udalost.x_root, udalost.y_root)
+
     def zmena_formatu(self):
         self.nastavenia["format"] = self.format.get()
         uloz_nastavenia(self.nastavenia)
@@ -1483,6 +1780,8 @@ class Aplikacia(tk.Tk):
         self.vybrane.clear()
         self.aktivny = None
         je_kluc = self.rezim.get() == "kluc"
+        # albumy majú dlhší popis ("Album 2001 · 13 skladieb ›") -> širší stĺpec
+        self.tabulka.column("info", width=255 if any(v.get("album") for v in self.vysledky) else 110)
         for i, v in enumerate(self.vysledky):
             self.tabulka.insert("", "end", iid=str(i), text="",
                                 image="" if je_kluc else self.prazdny_obrazok,
@@ -1492,6 +1791,9 @@ class Aplikacia(tk.Tk):
             self.oznac_uz_mame()
             threading.Thread(target=nacitaj_obrazky, args=(list(self.vysledky), self.kolo, self.posta),
                              daemon=True).start()
+            if any(v.get("album") for v in self.vysledky) and self.pohlad != "album":
+                threading.Thread(target=nacitaj_pocty_skladieb, args=(list(self.vysledky), self.kolo, self.posta),
+                                 daemon=True).start()
         self.ukaz_prazdny()
         self.aktualizuj_tlacidla()
         self.ukaz_detail()
@@ -1518,6 +1820,8 @@ class Aplikacia(tk.Tk):
             v["uz"] = uz
             if self.tabulka.exists(str(i)):
                 info = "✓ už máš" if uz else ("🎬 video  " + v["info"] if v.get("video") else v["info"])
+                if v.get("album") and not uz and self.pohlad != "album":
+                    info += "  ›"                              # album sa dá otvoriť
                 self.tabulka.set(str(i), "info", info)
                 self.oznac_riadok(i)
 
@@ -1532,6 +1836,14 @@ class Aplikacia(tk.Tk):
         if stary is not None and stary != self.aktivny and stary < len(self.vysledky):
             self.oznac_riadok(stary)
         self.ukaz_detail()
+        stlpec = self.tabulka.identify_column(udalost.x)
+        v = self.vysledky[int(riadok)] if int(riadok) < len(self.vysledky) else {}
+        if stlpec == "#5" and v.get("album") and self.pohlad != "album":   # "14 skladieb ›" -> otvoriť album
+            self.otvor_album(int(riadok))
+            return
+        if stlpec == "#4" and self.rezim.get() != "kluc" and self.pohlad != "album" and self.interpret(v):
+            self.otvor_interpreta(self.interpret(v))                  # klik na interpreta
+            return
         if self.tabulka.identify_column(udalost.x) == "#1":     # stĺpec ▶
             if self.hra == int(riadok):
                 self.zastav_ukazku()
@@ -1544,6 +1856,14 @@ class Aplikacia(tk.Tk):
     def kurzor_nad_zoznamom(self, udalost):
         riadok = self.tabulka.identify_row(udalost.y)
         self.tabulka.configure(cursor="hand2" if riadok else "")
+        # tooltip-like nápoveda v stavovom riadku
+        if riadok and self.rezim.get() != "kluc" and int(riadok) < len(self.vysledky) and not self.v_procese:
+            stlpec = self.tabulka.identify_column(udalost.x)
+            v = self.vysledky[int(riadok)]
+            if stlpec == "#4" and self.interpret(v) and self.pohlad != "album":
+                self.stav.configure(text=f"Klikni – všetko od {self.interpret(v)}", foreground=F["sivy"])
+            elif stlpec == "#5" and v.get("album") and self.pohlad != "album":
+                self.stav.configure(text="Klikni – zobraziť skladby albumu", foreground=F["sivy"])
 
     def prave_tlacidlo(self, udalost):
         riadok = self.tabulka.identify_row(udalost.y)
@@ -1586,6 +1906,9 @@ class Aplikacia(tk.Tk):
         else:
             self.vybrane.add(i)
             self.tabulka.set(str(i), "vyber", "☑")
+            if getattr(self, "zo_zivo", False) and self.rezim.get() != "kluc" and getattr(self, "posledne_hladane", None):
+                self.pridaj_do_historie(self.posledne_hladane)   # niečo si vybral -> hľadanie stálo za to
+                self.zo_zivo = False
         self.oznac_riadok(i)
         self.aktualizuj_tlacidla()
 
@@ -1598,15 +1921,114 @@ class Aplikacia(tk.Tk):
             slovo = "Pridať do fronty" if self.v_procese else "Stiahnuť"
             self.tl_hlavne.configure(style="Hlavne.TButton", text=f"{slovo}  ({n})" if n else slovo)
         self.tl_hlavne.state(["!disabled"] if n else ["disabled"])
-        self.tl_hladaj.state(["disabled"] if self.hlada else ["!disabled"])
+        self.tl_hladaj.state(["!disabled"])
+
+    # =====================================================================
+    # Otvorený album
+    # =====================================================================
+    def dvojklik(self, udalost):
+        riadok = self.tabulka.identify_row(udalost.y)
+        if riadok and self.tabulka.identify_column(udalost.x) != "#1" \
+                and int(riadok) < len(self.vysledky) and self.vysledky[int(riadok)].get("album"):
+            self.otvor_album(int(riadok))
+
+    def _uloz_pohlad(self):
+        """Zapamätá si aktuálny zoznam, aby sa dalo vrátiť (← Späť)."""
+        self.zasobnik.append({"vysledky": list(self.vysledky), "obrazky": dict(self.obrazky), "pohlad": self.pohlad,
+                              "album": self.otvoreny_album, "nadpis": self.album_nadpis.cget("text"),
+                              "popis": self.album_popis.cget("text")})
+
+    def _ukaz_listu(self, nadpis, popis, spat_na):
+        self.album_nadpis.configure(text=nadpis)
+        self.album_popis.configure(text=popis)
+        self.album_spat.configure(text=f"← {spat_na}")
+        if not self.album_lista.winfo_ismapped():
+            self.album_lista.pack(fill="x", pady=(0, 10), before=self.ram_zoznamu)
+
+    def otvor_album(self, i):
+        if i >= len(self.vysledky) or not self.vysledky[i].get("album") or self.pohlad == "album":
+            return
+        album = self.vysledky[i]
+        spat_na = "Interpret" if self.pohlad == "interpret" else "Výsledky"
+        self._uloz_pohlad()
+        self.pohlad, self.otvoreny_album = "album", album
+        self._ukaz_listu(album["nazov"], "načítavam skladby…", spat_na)
+        self.album_vsetky.pack(side="right")
+        self.zacni_hladat(f"Otváram album „{album['nazov']}“…")
+        threading.Thread(target=nacitaj_skladby_albumu, args=(album, self.posta, self.cislo_hladania),
+                         daemon=True).start()
+
+    def otvor_interpreta(self, meno):
+        if not meno or self.rezim.get() == "kluc":
+            return
+        if self.pohlad == "interpret" and self.album_nadpis.cget("text") == meno:
+            return
+        spat_na = {"album": "Album", "interpret": "Interpret"}.get(self.pohlad, "Výsledky")
+        self._uloz_pohlad()
+        self.pohlad, self.otvoreny_album = "interpret", None
+        self._ukaz_listu(meno, "načítavam…", spat_na)
+        self.album_vsetky.pack_forget()
+        self.zacni_hladat(f"Načítavam interpreta {meno}…")
+        threading.Thread(target=nacitaj_interpreta, args=(meno, self.posta, self.cislo_hladania),
+                         daemon=True).start()
+
+    def zatvor_album(self, obnov=True):
+        """← Späť: vráti predchádzajúci zoznam. obnov=False = zahodí celú históriu (nové hľadanie)."""
+        if self.pohlad is None:
+            return
+        self.cislo_hladania = getattr(self, "cislo_hladania", 0) + 1          # zruší rozbehnuté načítanie
+        self.hlada = False
+        if not obnov or not self.zasobnik:
+            self.zasobnik.clear()
+            self.pohlad, self.otvoreny_album = None, None
+            self.album_lista.pack_forget()
+            return
+        stav = self.zasobnik.pop()
+        self.pohlad, self.otvoreny_album = stav["pohlad"], stav["album"]
+        self.vysledky = stav["vysledky"]
+        self.ukaz_vysledky()
+        for i, foto in stav["obrazky"].items():                                 # obrázky netreba sťahovať znova
+            if self.tabulka.exists(str(i)):
+                self.obrazky[i] = foto
+                self.tabulka.item(str(i), image=foto)
+        if self.pohlad is None:
+            self.album_lista.pack_forget()
+        else:
+            spat_na = {"album": "Album", "interpret": "Interpret"}.get(
+                self.zasobnik[-1]["pohlad"] if self.zasobnik else None, "Výsledky")
+            self._ukaz_listu(stav["nadpis"], stav["popis"], spat_na)
+            if self.pohlad == "album":
+                self.album_vsetky.pack(side="right")
+            else:
+                self.album_vsetky.pack_forget()
+        self.aktualizuj_tlacidla()
 
     # =====================================================================
     # Vyhľadávanie
     # =====================================================================
-    def hladaj(self):
-        text = self.pole.get().strip()
-        if not text or self.hlada:
+    def pise(self, udalost):
+        """Hľadanie počas písania: spustí sa 0,6 s po poslednom stlačení klávesu."""
+        self.napoveda()
+        if udalost is not None and udalost.keysym in ("Return", "KP_Enter", "Up", "Down", "Left", "Right",
+                                                       "Shift_L", "Shift_R", "Control_L", "Control_R", "Escape",
+                                                       "Tab", "Alt_L", "Alt_R"):
             return
+        if getattr(self, "casovac_hladania", None):
+            self.after_cancel(self.casovac_hladania)
+        self.casovac_hladania = self.after(600, lambda: self.hladaj(zo_zivo=True))
+
+    def hladaj(self, zo_zivo=False):
+        if getattr(self, "casovac_hladania", None):
+            self.after_cancel(self.casovac_hladania)
+            self.casovac_hladania = None
+        text = self.pole.get().strip()
+        if not text:
+            return
+        if zo_zivo and (len(text) < 3 or text == getattr(self, "posledne_hladane", None)):
+            return                                    # príliš krátke alebo už hľadané
+        self.posledne_hladane = text
+        self.zo_zivo = zo_zivo
+        self.zatvor_album(obnov=False)
         odkaz = text if text.startswith("http") else "https://" + text
         if text.startswith("http") or je_youtube(odkaz):       # vložený odkaz, aj bez https://
             if not je_youtube(odkaz):
@@ -1614,15 +2036,23 @@ class Aplikacia(tk.Tk):
                                               "Z bezpečnostných dôvodov beriem len youtube.com.")
                 return
             self.zacni_hladat("Načítavam odkaz…")
-            threading.Thread(target=nacitaj_odkaz, args=(odkaz, self.posta, self.volby.get("youtube_music", True)),
-                             daemon=True).start()
+            threading.Thread(target=nacitaj_odkaz, args=(odkaz, self.posta, self.volby.get("youtube_music", True),
+                                                         self.cislo_hladania), daemon=True).start()
+            return
+        # rovnaké hľadanie za posledných 10 minút -> hneď z pamäte, bez čakania na YouTube
+        kluc = (text.lower(), self.rezim.get(), self.volby.get("youtube_music", True))
+        ulozene = self.pamat_hladania.get(kluc)
+        if ulozene and time.time() - ulozene[0] < 600:
+            self.zacni_hladat("")
+            self.posta.put(("vysledky", text, [dict(v) for v in ulozene[1]], ulozene[2], self.cislo_hladania))
             return
         self.zacni_hladat(f"Hľadám „{text}“…")
         threading.Thread(target=vyhladaj, args=(text, self.rezim.get() == "albumy", int(self.volby["pocet"]),
-                                                self.posta, self.volby.get("youtube_music", True)),
-                         daemon=True).start()
+                                                self.posta, self.volby.get("youtube_music", True),
+                                                self.cislo_hladania), daemon=True).start()
 
     def zacni_hladat(self, text):
+        self.cislo_hladania = getattr(self, "cislo_hladania", 0) + 1   # novšie hľadanie prebije staršie
         self.hlada = True
         self.vysledky = []
         self.ukaz_vysledky()
@@ -1633,7 +2063,7 @@ class Aplikacia(tk.Tk):
     # Prehrávač ukážky (pygame)
     # =====================================================================
     def vypocuj(self, i):
-        if pygame is None:
+        if not nacitaj_pygame():
             messagebox.showinfo(NAZOV, "Prehrávač nie je nainštalovaný. Spusti  1 - Instaluj.bat")
             return
         self.zastav_ukazku()
@@ -1701,6 +2131,16 @@ class Aplikacia(tk.Tk):
             p["pauza"] = True
             self.tl_pauza.configure(text="▶")
 
+    def posuvnik_klik(self, udalost):
+        """Prepočíta pozíciu myši na sekundy a nastaví posuvník (namiesto malých krokov ttk.Scale)."""
+        self.tahame = True
+        sirka = max(self.posuvnik_cas.winfo_width(), 1)
+        koniec = float(self.posuvnik_cas.cget("to"))
+        self.posuvnik_cas.set(max(0.0, min(koniec, udalost.x / sirka * koniec)))
+        if self.prehravac:
+            self.cas_napis.configure(text=f"{cas(self.posuvnik_cas.get()) or '0:00'} / {cas(self.prehravac['dlzka'])}")
+        return "break"                                 # vypne pôvodné správanie ttk.Scale
+
     def posun_ukazku(self, _udalost=None):
         """Pustí ukážku od miesta, kam sa posunul posuvník."""
         self.tahame = False
@@ -1710,6 +2150,7 @@ class Aplikacia(tk.Tk):
         p["zaciatok"] = float(self.posuvnik_cas.get())
         if not p["pauza"]:
             pygame.mixer.music.play(start=p["zaciatok"])
+        return "break"
 
     def zastav_ukazku(self):
         if self.prehravac:
@@ -1884,6 +2325,8 @@ class Aplikacia(tk.Tk):
         self.aktualizuj_tlacidla()
 
     def ukaz_frontu(self, nazov=None):
+        self.stav.unbind("<Button-1>")
+        self.stav.configure(cursor="")
         if nazov:
             self.aktualne_stahovanie = nazov
         zvysok = self.v_procese - 1
@@ -1891,6 +2334,16 @@ class Aplikacia(tk.Tk):
         if zvysok > 0:
             text += f"  ·  vo fronte ešte {zvysok}"
         self.stav.configure(text=text, foreground=F["sivy"])
+
+    def upozorni(self):
+        """Koniec sťahovania: krátky zvuk a bliknutie na paneli úloh, ak je okno v pozadí."""
+        try:
+            self.bell()
+            if os.name == "nt" and self.focus_displayof() is None:
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                ctypes.windll.user32.FlashWindow(hwnd, True)
+        except Exception:
+            pass
 
     def zrus_stahovanie(self):
         if not self.v_procese:
@@ -1918,8 +2371,10 @@ class Aplikacia(tk.Tk):
                                     foreground=F["cerveny_text"])
                 messagebox.showwarning(NAZOV, "Toto sa nepodarilo stiahnuť:\n\n" + "\n".join(v["chyby"][:10]))
             elif v["subory"]:
-                self.stav.configure(text=f"✓ Hotovo – uložené: {v['subory']}. "
-                                         "Pred vytiahnutím kľúč bezpečne odober.", foreground=F["zelena"])
+                self.stav.configure(text=f"✓ Hotovo – uložené: {v['subory']}. Otvoriť priečinok ›",
+                                    foreground=F["zelena"], cursor="hand2")
+                self.stav.bind("<Button-1>", lambda e: (self.otvor_ciel(), self.stav.configure(cursor="")))
+            self.upozorni()
         else:
             self.ukaz_frontu()
         self.uz_mame = co_uz_mame(self.ciel())
@@ -1980,7 +2435,9 @@ class Aplikacia(tk.Tk):
         self.b_detail_obr.pack(anchor="w")
         self.b_detail_nazov = ttk.Label(self.b_detail, text="", style="Detail.TLabel", wraplength=272, justify="left")
         self.b_detail_nazov.pack(anchor="w", pady=(10, 2))
-        self.b_detail_kanal = ttk.Label(self.b_detail, text="", style="Maly.TLabel")
+        self.b_detail_kanal = ttk.Label(self.b_detail, text="", style="Odkaz.TLabel", cursor="hand2")
+        self.b_detail_kanal.bind("<Button-1>", lambda e: self.aktivny is not None and
+                                 self.otvor_interpreta(self.interpret(self.vysledky[self.aktivny])))
         self.b_detail_kanal.pack(anchor="w")
         self.b_detail_info = ttk.Label(self.b_detail, text="", style="Maly.TLabel")
         self.b_detail_info.pack(anchor="w")
@@ -1992,6 +2449,8 @@ class Aplikacia(tk.Tk):
         self.b_detail_oblubeny = ttk.Button(tlacidla, text="☆ Obľúbený", takefocus=False, style="Detail.TButton",
                                             command=self.prepni_oblubeny_aktivny)
         self.b_detail_oblubeny.pack(side="left", padx=(6, 0))
+        self.b_detail_album = ttk.Button(tlacidla, text="☰ Skladby", takefocus=False, style="Detail.TButton",
+                                         command=lambda: self.aktivny is not None and self.otvor_album(self.aktivny))
         self.b_detail_yt = ttk.Label(self.b_detail, text="Otvoriť na YouTube", style="Odkaz.TLabel", cursor="hand2")
         self.b_detail_yt.pack(anchor="w", pady=(8, 0))
         self.b_detail_yt.bind("<Button-1>", lambda e: self.aktivny is not None and
@@ -2035,6 +2494,7 @@ class Aplikacia(tk.Tk):
         # fronta – len keď v nej niečo je
         for w in self.b_fronta.winfo_children():
             w.destroy()
+        self.b_stavy = {}
         if self.fronta_zoznam:
             if not self.b_fronta_nadpis.winfo_ismapped():
                 self.b_fronta_nadpis.pack(anchor="w", before=self.b_obl_nadpis)
@@ -2044,7 +2504,9 @@ class Aplikacia(tk.Tk):
                 riadok.pack(fill="x", pady=1)
                 nazov = z["nazov"] if len(z["nazov"]) <= 30 else z["nazov"][:29] + "…"
                 ttk.Label(riadok, text=nazov, style="Maly.TLabel", foreground=F["text"]).pack(side="left")
-                ttk.Label(riadok, text=z["stav"], style="Maly.TLabel", foreground=F[z["farba"]]).pack(side="right")
+                stav = ttk.Label(riadok, text=z["stav"], style="Maly.TLabel", foreground=F[z["farba"]])
+                stav.pack(side="right")
+                self.b_stavy[z["id"]] = stav
             if any(z["stav"] in ("✓ hotovo", "✕ chyba", "zrušené") for z in self.fronta_zoznam):
                 self.b_vycistit.pack(anchor="w", pady=(0, 16), after=self.b_fronta)
                 self.b_fronta.pack_configure(pady=(6, 4))
@@ -2066,7 +2528,7 @@ class Aplikacia(tk.Tk):
             riadok.pack(fill="x", pady=1)
             odkaz = ttk.Label(riadok, text="★ " + meno, style="Odkaz.TLabel", cursor="hand2")
             odkaz.pack(side="left")
-            odkaz.bind("<Button-1>", lambda e, t=meno: self.hladaj_z_historie(t))
+            odkaz.bind("<Button-1>", lambda e, t=meno: self.otvor_interpreta_z_panela(t))
             zmaz = ttk.Label(riadok, text="✕", style="Maly.TLabel", cursor="hand2")
             zmaz.pack(side="right")
             zmaz.bind("<Button-1>", lambda e, t=meno: self.prepni_oblubeny(t))
@@ -2078,9 +2540,18 @@ class Aplikacia(tk.Tk):
         if not historia:
             ttk.Label(self.b_historia, text="Zatiaľ nič.", style="Maly.TLabel").pack(anchor="w")
         for h in historia:
-            odkaz = ttk.Label(self.b_historia, text=h, style="Odkaz.TLabel", cursor="hand2")
-            odkaz.pack(anchor="w", pady=1)
+            riadok = ttk.Frame(self.b_historia)
+            riadok.pack(fill="x", pady=1)
+            odkaz = ttk.Label(riadok, text=h, style="Odkaz.TLabel", cursor="hand2")
+            odkaz.pack(side="left")
             odkaz.bind("<Button-1>", lambda e, t=h: self.hladaj_z_historie(t))
+            zmaz = ttk.Label(riadok, text="✕", style="Maly.TLabel", cursor="hand2")
+            zmaz.pack(side="right")
+            zmaz.bind("<Button-1>", lambda e, t=h: self.zmaz_z_historie(t))
+        if historia:
+            vsetko = ttk.Label(self.b_historia, text="Vymazať všetko", style="Odkaz.TLabel", cursor="hand2")
+            vsetko.pack(anchor="w", pady=(4, 0))
+            vsetko.bind("<Button-1>", lambda e: self.zmaz_z_historie(None))
         self.obnov_bocny_kluc()
 
     # ----- detail pesničky
@@ -2099,7 +2570,10 @@ class Aplikacia(tk.Tk):
                                else self.b_fronta_nadpis)
             self.b_detail_ciara.pack(fill="x", pady=16, after=self.b_detail)
         self.b_detail_nazov.configure(text=v["nazov"])
-        self.b_detail_kanal.configure(text=("Album: " + v["kanal"]) if kluc and v["kanal"] else v["kanal"])
+        if kluc:
+            self.b_detail_kanal.configure(text=("Album: " + v["kanal"]) if v["kanal"] else "", style="Maly.TLabel")
+        else:
+            self.b_detail_kanal.configure(text=self.interpret(v) or v["kanal"], style="Odkaz.TLabel")
         info = [v["info"]] if v.get("info") else []
         if v.get("pozretia"):
             info.append(pocet_pozreti(v["pozretia"]))
@@ -2109,6 +2583,10 @@ class Aplikacia(tk.Tk):
             info.append("🎬 hudobné video – môže znieť inak")
         self.b_detail_info.configure(text="  ·  ".join(info))
         self.b_detail_hraj.configure(text="■ Zastaviť" if self.hra == i else "▶ Vypočuť")
+        if v.get("album") and self.pohlad != "album":
+            self.b_detail_album.pack(side="left", padx=(6, 0))
+        else:
+            self.b_detail_album.pack_forget()
         interpret = self.interpret(v)
         if kluc or not interpret:
             self.b_detail_oblubeny.pack_forget()
@@ -2147,7 +2625,10 @@ class Aplikacia(tk.Tk):
         nazov = v.get("nazov", "")
         if " - " in nazov and not v.get("album"):
             return nazov.split(" - ")[0].strip()
-        return re.sub(r"\s*(- Topic|VEVO|Official)\s*$", "", v.get("kanal") or "", flags=re.I).strip()
+        kanal = (v.get("kanal") or "").lstrip("♪ ").strip()
+        if re.fullmatch(r"\d+\.", kanal):                 # v otvorenom albume je v stĺpci číslo skladby
+            return ""
+        return re.sub(r"\s*(- Topic|VEVO|Official)\s*$", "", kanal, flags=re.I).strip()
 
     def prepni_oblubeny(self, meno):
         oblubeni = self.nastavenia.setdefault("oblubeni", [])
@@ -2186,13 +2667,23 @@ class Aplikacia(tk.Tk):
         for z in self.fronta_zoznam:
             if z["id"] == uloha.get("id"):
                 if z["stav"] != stav:
+                    rovnaka_farba = z["farba"] == farba
                     z["stav"], z["farba"] = stav, farba
-                    self.obnov_bocny()
+                    stitok = getattr(self, "b_stavy", {}).get(z["id"])
+                    if rovnaka_farba and stitok is not None and self.bocny_viditelny:
+                        stitok.configure(text=stav)          # len percentá – stačí prepísať text
+                    else:
+                        self.obnov_bocny()
                 break
 
     def vycisti_frontu(self):
         self.fronta_zoznam = [z for z in self.fronta_zoznam if z["stav"] not in ("✓ hotovo", "✕ chyba", "zrušené")]
         self.obnov_bocny()
+
+    def otvor_interpreta_z_panela(self, meno):
+        if self.rezim.get() == "kluc":
+            self.prepni_rezim("pesnicky")
+        self.otvor_interpreta(meno)
 
     def hladaj_z_historie(self, text):
         if self.rezim.get() == "kluc":
@@ -2268,7 +2759,7 @@ class Aplikacia(tk.Tk):
             f"yt-dlp:    {yt_dlp.version.__version__}",
             f"ffmpeg:    {'OK' if os.path.isfile(FFMPEG) else 'CHÝBA'}  {FFMPEG}",
             f"deno:      {najdi_deno() or 'CHÝBA – YouTube nemusí fungovať'}",
-            f"pygame:    {pygame.version.ver if pygame else 'chýba (bez ukážky)'}",
+            f"pygame:    {pygame.version.ver if pygame else ('OK (načíta sa pri ukážke)' if __import__('importlib').util.find_spec('pygame') else 'chýba (bez ukážky)')}",
             f"Pillow:    {getattr(sys.modules.get('PIL'), '__version__', 'OK') if Image else 'chýba (bez obrázkov)'}",
             f"Kľúče:     {', '.join(f'{k[:2]} {n}' for k, n in self.kluce) or 'žiadny'}",
             f"Cieľ:      {self.ciel() or '-'}",
@@ -2289,22 +2780,28 @@ class Aplikacia(tk.Tk):
                 druh = sprava[0]
 
                 if druh == "vysledky":
+                    _, hladane, vysledky, z_music, cislo = sprava
+                    if cislo != getattr(self, "cislo_hladania", 0):
+                        continue                           # výsledok staršieho hľadania – zahodíme
                     self.hlada = False
-                    _, hladane, vysledky, z_music = sprava
+                    if vysledky:
+                        self.pamat_hladania[(hladane.lower(), self.rezim.get(), self.volby.get("youtube_music", True))] = \
+                            (time.time(), [dict(v) for v in vysledky], z_music)
                     if self.rezim.get() != "kluc":
-                        self.pridaj_do_historie(hladane)
+                        if not getattr(self, "zo_zivo", False):
+                            self.pridaj_do_historie(hladane)   # do histórie len potvrdené hľadania
                         self.vysledky = vysledky
                         self.ukaz_vysledky()
                         if not vysledky:
                             self.ukaz_prazdny("Nič som nenašiel.")
-                        elif z_music:
-                            self.stav.configure(text="♪ Pôvodné nahrávky z YouTube Music", foreground=F["sivy"])
-                        elif self.volby.get("youtube_music", True):
-                            self.stav.configure(text="YouTube Music nič nenašiel – výsledky z bežného YouTube",
-                                                foreground=F["sivy"])
+                        elif not self.v_procese:
+                            self.stav.configure(text=("♪ = pôvodná nahrávka z YouTube Music,  🎬 = hudobné video"
+                                                      if z_music else "Výsledky z YouTube"), foreground=F["sivy"])
                     self.aktualizuj_tlacidla()
 
                 elif druh == "odkaz":
+                    if sprava[2] != getattr(self, "cislo_hladania", 0):
+                        continue
                     self.hlada = False
                     polozky = sprava[1]
                     self.prepni_rezim("albumy" if polozky[0]["album"] else "pesnicky")
@@ -2315,6 +2812,49 @@ class Aplikacia(tk.Tk):
                         self.stav.configure(text="♪ Našiel som pôvodnú nahrávku – je vybraná. "
                                                  "Video je pod ňou, keby si chcel jeho verziu.",
                                             foreground=F["sivy"])
+
+                elif druh == "pocet_skladieb":
+                    _, kolo, i, pocet = sprava
+                    if kolo == self.kolo and i < len(self.vysledky) and self.pohlad != "album":
+                        v = self.vysledky[i]
+                        zaklad = re.sub(r"\s*·?\s*\d+ skladb(a|y|ieb)$", "", v["info"]).replace("album", "").strip()
+                        pocet_text = kusov(pocet, "skladba", "skladby", "skladieb")
+                        v["info"] = f"{zaklad} · {pocet_text}" if zaklad else pocet_text
+                        if self.tabulka.exists(str(i)) and not v.get("uz"):
+                            self.tabulka.set(str(i), "info", v["info"] + "  ›")
+                        if i == self.aktivny:
+                            self.ukaz_detail()
+
+                elif druh == "interpret":
+                    _, meno, polozky, pocet_albumov, cislo = sprava
+                    if cislo != getattr(self, "cislo_hladania", 0) or self.pohlad != "interpret":
+                        continue
+                    self.hlada = False
+                    self.vysledky = polozky
+                    self.ukaz_vysledky()
+                    piesni = len(polozky) - pocet_albumov
+                    self.album_popis.configure(text="  ·  ".join(x for x in (
+                        kusov(pocet_albumov, "album", "albumy", "albumov") if pocet_albumov else "",
+                        kusov(piesni, "pesnička", "pesničky", "pesničiek") if piesni else "") if x))
+                    if not polozky:
+                        self.ukaz_prazdny("Nič som nenašiel.")
+                    self.aktualizuj_tlacidla()
+
+                elif druh == "skladby_albumu":
+                    _, album, polozky, cislo = sprava
+                    if cislo != getattr(self, "cislo_hladania", 0) or self.pohlad != "album" \
+                            or self.otvoreny_album is not album:
+                        continue
+                    self.hlada = False
+                    self.vysledky = polozky
+                    self.ukaz_vysledky()
+                    spolu = sum(cas_na_sekundy(p["info"]) for p in polozky)
+                    popis = (album.get("kanal") or "").lstrip("♪ ").strip()
+                    self.album_popis.configure(text="  ·  ".join(x for x in (
+                        popis, kusov(len(polozky), "skladba", "skladby", "skladieb"), cas(spolu) if spolu else "") if x))
+                    if not polozky:
+                        self.ukaz_prazdny("Album je prázdny alebo nedostupný.")
+                    self.aktualizuj_tlacidla()
 
                 elif druh == "obrazok":
                     _, kolo, i, obr = sprava
@@ -2390,11 +2930,16 @@ class Aplikacia(tk.Tk):
                         self.rozsirene_okno.vysledok(druh, sprava[1], sprava[2])
 
                 elif druh == "chyba":
+                    if len(sprava) > 2 and sprava[2] != getattr(self, "cislo_hladania", 0):
+                        continue
                     self.hlada = False
                     self.vysledky = []
                     self.ukaz_vysledky()
                     self.aktualizuj_tlacidla()
-                    messagebox.showerror(NAZOV, sprava[1])
+                    if getattr(self, "zo_zivo", False):
+                        self.ukaz_prazdny("Hľadanie sa nepodarilo. Skontroluj internet a stlač Hľadať.")
+                    else:
+                        messagebox.showerror(NAZOV, sprava[1])
         except queue.Empty:
             pass
         self.after(100, self.skontroluj_postu)
