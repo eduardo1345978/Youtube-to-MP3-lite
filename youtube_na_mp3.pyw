@@ -40,7 +40,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.4.0"
+VERZIA = "1.5.0"
 
 try:
     import yt_dlp
@@ -452,7 +452,7 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True):
                 info_text = cas(e.get("duration"))
             kanal = e.get("channel") or e.get("uploader") or ", ".join(e.get("artists") or []) or ""
             nazov = e.get("title") or "?"
-            interpreti = ", ".join(e.get("artists") or []) or e.get("artist")
+            interpreti = (e.get("artists") or [None])[0] or (e.get("artist") or "").split(",")[0].strip()
             if z_music and not albumy and interpreti and " - " not in nazov:
                 nazov = f"{interpreti} - {nazov}"            # YouTube Music dáva len názov skladby
             vysledky.append({
@@ -476,8 +476,71 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True):
         posta.put(("chyba", f"Vyhľadávanie nefunguje:\n{chyba}"))
 
 
-def nacitaj_odkaz(odkaz, posta):
-    """Zistí názov, kanál a dĺžku vloženého odkazu (pesnička alebo playlist/album)."""
+def _porovnaj(text):
+    """Text na porovnávanie: malé písmená, bez diakritiky a interpunkcie."""
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", text).split())
+
+
+def _zaklad(nazov):
+    """'Get Lucky (feat. Pharrell) [Remastered]' / 'Get Lucky ft. X' -> 'get lucky'."""
+    nazov = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", nazov or "")
+    nazov = re.split(r"\s+(?:feat\.?|ft\.?|featuring|with)\s+", nazov, flags=re.I)[0]
+    return _porovnaj(nazov)
+
+
+def najdi_povodnu_nahravku(info):
+    """
+    K hudobnému videu nájde tú istú pesničku v YouTube Music (pôvodná albumová nahrávka).
+    Vráti položku do zoznamu alebo None, keď nič dosť podobné nenájde.
+    """
+    from difflib import SequenceMatcher
+    if info.get("artist") and info.get("track"):                # YouTube to o hudobnom videu často vie
+        interpret, skladba = info["artist"].split(",")[0].strip(), info["track"]
+    else:
+        interpret, skladba = interpret_a_skladba(cisty_nazov(info.get("title") or ""),
+                                                 info.get("channel") or info.get("uploader"))
+    if not skladba:
+        return None
+    hladane = f"{interpret} {skladba}".strip()
+    kandidati = _hladaj_raz(f"https://music.youtube.com/search?q={quote_plus(hladane)}#songs", 5)
+    najlepsi, skore = None, 0.0
+    for k in kandidati:
+        if not k.get("id") or k["id"] == info.get("id"):
+            continue
+        k_interpret = ", ".join(k.get("artists") or []) or k.get("artist") or k.get("channel") or ""
+        # hlavne sa porovná základ názvu (bez zátvoriek a feat.), celý názov rozhodne pri zhode
+        # – tak vyhrá "Windowlicker" nad "Windowlicker (Acid Edit)"
+        podobnost_nazvu = (0.9 * SequenceMatcher(None, _zaklad(skladba), _zaklad(k.get("title"))).ratio() +
+                           0.1 * SequenceMatcher(None, _porovnaj(skladba), _porovnaj(k.get("title") or "")).ratio())
+        # stačí, že sedí jeden z interpretov ("Daft Punk" v "Daft Punk, Pharrell Williams")
+        podobnost_interpreta = (max(SequenceMatcher(None, _porovnaj(interpret), _porovnaj(x)).ratio()
+                                    for x in re.split(r",|&| and | x ", k_interpret) if x.strip())
+                                if interpret and k_interpret else 0.5)
+        sucet = 0.65 * podobnost_nazvu + 0.35 * podobnost_interpreta
+        if sucet > skore:
+            najlepsi, skore = k, sucet
+    log.info("Pôvodná nahrávka k %r: %r (zhoda %.2f)", info.get("title"), najlepsi and najlepsi.get("title"), skore)
+    if not najlepsi or skore < 0.72:                            # radšej nič, ako zlá pesnička
+        return None
+    k_interpret = (najlepsi.get("artists") or [None])[0] or interpret     # len hlavný interpret
+    nazov = najlepsi.get("title") or skladba
+    return {
+        "nazov": f"{k_interpret} - {nazov}" if k_interpret and " - " not in nazov else nazov,
+        "kanal": "♪ pôvodná nahrávka",
+        "info": cas(najlepsi.get("duration")),
+        "odkaz": f"https://www.youtube.com/watch?v={najlepsi['id']}",
+        "album": False,
+        "obrazok": nahlad_z(najlepsi),
+        "pozretia": najlepsi.get("view_count"),
+    }
+
+
+def nacitaj_odkaz(odkaz, posta, youtube_music=True):
+    """
+    Zistí názov, kanál a dĺžku vloženého odkazu (pesnička alebo playlist/album).
+    Pri videu skúsi nájsť aj pôvodnú nahrávku z YouTube Music a dá ju na prvé miesto.
+    """
     try:
         n = zakladne_nastavenia()
         n["extract_flat"] = "in_playlist"
@@ -498,7 +561,17 @@ def nacitaj_odkaz(odkaz, posta):
             "pozretia": info.get("view_count"),
             "obrazok": (info.get("thumbnails") or [{}])[-1].get("url") if album else nahlad_z(info),
         }
-        posta.put(("odkaz", polozka))
+        polozky = [polozka]
+        if not album and youtube_music and "music.youtube.com" not in odkaz:
+            try:
+                povodna = najdi_povodnu_nahravku(info)
+            except Exception:
+                log.info("Hľadanie pôvodnej nahrávky zlyhalo", exc_info=True)
+                povodna = None
+            if povodna:
+                polozka["video"] = True
+                polozky = [povodna, polozka]
+        posta.put(("odkaz", polozky))
     except Exception as chyba:
         log.exception("Odkaz %s sa nedal otvoriť", odkaz)
         posta.put(("chyba", f"Tento odkaz sa nedá otvoriť:\n{chyba}"))
@@ -661,7 +734,7 @@ def stiahni_polozku(uloha, posta, zrus):
             if not os.path.exists(subor):
                 continue
             nazov = p.get("title", "pesnicka")
-            interpreti = p.get("artist") or ", ".join(p.get("artists") or [])
+            interpreti = (p.get("artists") or [None])[0] or (p.get("artist") or "").split(",")[0].strip()
             if interpreti and " - " not in nazov and not je_album:
                 nazov = f"{interpreti} - {nazov}"           # pesnička z YouTube Music: doplníme interpreta
             if volby.get("ciste_nazvy", True):
@@ -1541,7 +1614,8 @@ class Aplikacia(tk.Tk):
                                               "Z bezpečnostných dôvodov beriem len youtube.com.")
                 return
             self.zacni_hladat("Načítavam odkaz…")
-            threading.Thread(target=nacitaj_odkaz, args=(odkaz, self.posta), daemon=True).start()
+            threading.Thread(target=nacitaj_odkaz, args=(odkaz, self.posta, self.volby.get("youtube_music", True)),
+                             daemon=True).start()
             return
         self.zacni_hladat(f"Hľadám „{text}“…")
         threading.Thread(target=vyhladaj, args=(text, self.rezim.get() == "albumy", int(self.volby["pocet"]),
@@ -2232,11 +2306,15 @@ class Aplikacia(tk.Tk):
 
                 elif druh == "odkaz":
                     self.hlada = False
-                    polozka = sprava[1]
-                    self.prepni_rezim("albumy" if polozka["album"] else "pesnicky")
-                    self.vysledky = [polozka]
+                    polozky = sprava[1]
+                    self.prepni_rezim("albumy" if polozky[0]["album"] else "pesnicky")
+                    self.vysledky = polozky
                     self.ukaz_vysledky()
-                    self.prepni("0")                       # rovno zaškrtnuté
+                    self.prepni("0")                       # rovno zaškrtnuté (pôvodná nahrávka, ak sa našla)
+                    if len(polozky) > 1:
+                        self.stav.configure(text="♪ Našiel som pôvodnú nahrávku – je vybraná. "
+                                                 "Video je pod ňou, keby si chcel jeho verziu.",
+                                            foreground=F["sivy"])
 
                 elif druh == "obrazok":
                     _, kolo, i, obr = sprava
