@@ -35,7 +35,9 @@ jobs:
           python -m pip install --upgrade "yt-dlp[default]"
 
       - name: Kontrola kódu
-        run: python -m py_compile youtube_na_mp3.pyw
+        run: |
+          python -m py_compile youtube_na_mp3.pyw
+          python -m py_compile youtube_na_mp3_pro.pyw
 
       - name: Verzia
         id: verzia
@@ -74,6 +76,26 @@ jobs:
             --collect-all tkinterdnd2 `
             youtube_na_mp3.pyw
 
+      - name: PyInstaller (Pro)
+        shell: pwsh
+        run: |
+          # Pro importuje jadro obyčajnej verzie – ako .py ho PyInstaller nájde a pribalí
+          Copy-Item youtube_na_mp3.pyw youtube_na_mp3.py
+          $deno = python -c "import deno;print(deno.find_deno_bin())"
+          python -m PyInstaller --noconfirm --clean --windowed --onedir --noupx `
+            --name "YouTube na MP3 Pro" `
+            --icon "ikona_pro.ico" `
+            --version-file "verzia_pro.txt" `
+            --paths . `
+            --hidden-import youtube_na_mp3 `
+            --add-data "ikona_pro.ico;." `
+            --add-binary "$deno;." `
+            --collect-all yt_dlp `
+            --collect-all yt_dlp_ejs `
+            --collect-all imageio_ffmpeg `
+            --exclude-module pygame `
+            youtube_na_mp3_pro.pyw
+
       - name: Inno Setup
         shell: pwsh
         run: |
@@ -84,6 +106,10 @@ jobs:
           & $iscc /Q "/DVerzia=${{ steps.verzia.outputs.cislo }}" instalator.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item "YouTube na MP3 - Instalator.exe" | Format-List Name, Length
+          $pro = python -c "import re;print(re.search(r'VERZIA = .([0-9.]+).', open('youtube_na_mp3_pro.pyw', encoding='utf-8').read()).group(1))"
+          & $iscc /Q "/DVerzia=$pro" instalator_pro.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "YouTube na MP3 Pro - Instalator.exe" | Format-List Name, Length
 
       - name: Uložiť ako artefakt
         id: artefakt
@@ -131,6 +157,9 @@ jobs:
           EOF
           # GitHub by v názve nahradil medzery bodkami -> premenujeme
           cp "YouTube na MP3 - Instalator.exe" "YouTube-na-MP3-Instalator.exe"
+          cp "YouTube na MP3 Pro - Instalator.exe" "YouTube-na-MP3-Pro-Instalator.exe"
+          sha256sum "YouTube-na-MP3-Pro-Instalator.exe" > "YouTube-na-MP3-Pro-Instalator.exe.sha256"
+          printf '\n**Pro verzia** (viac funkcií: video, playlisty, kanály, Spotify, BPM a tónina, knižnica): `YouTube-na-MP3-Pro-Instalator.exe`\n' >> poznamky.md
           # kontrolný súčet – program ním overuje aktualizácie, ľudia ním môžu overiť stiahnutý súbor
           sha256sum "YouTube-na-MP3-Instalator.exe" > "YouTube-na-MP3-Instalator.exe.sha256"
           HASH=$(cut -d' ' -f1 "YouTube-na-MP3-Instalator.exe.sha256")
@@ -139,8 +168,10 @@ jobs:
             # vydanie "najnovsia" sa zakaždým vytvorí nanovo z aktuálneho kódu
             gh release delete najnovsia --cleanup-tag --yes || true
             gh release create najnovsia "YouTube-na-MP3-Instalator.exe" "YouTube-na-MP3-Instalator.exe.sha256" \
+              "YouTube-na-MP3-Pro-Instalator.exe" "YouTube-na-MP3-Pro-Instalator.exe.sha256" \
               --title "Najnovšia verzia (yt-dlp $YTDLP)" --notes-file poznamky.md --target "$GITHUB_SHA" --latest
           else
             gh release create "$VYDANIE" "YouTube-na-MP3-Instalator.exe" "YouTube-na-MP3-Instalator.exe.sha256" \
+              "YouTube-na-MP3-Pro-Instalator.exe" "YouTube-na-MP3-Pro-Instalator.exe.sha256" \
               --title "YouTube na MP3 $CISLO" --notes-file poznamky.md
           fi

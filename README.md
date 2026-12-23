@@ -140,3 +140,19 @@ bez ich súhlasu nepovoľujú a väčšina hudby je chránená autorským právo
 ## Licencia
 
 [GPL-3.0](LICENSE) © 2026 Šimon Brtáň
+
+## YouTube na MP3 Pro
+
+Samostatná appka s viac funkciami (inštalátor `YouTube-na-MP3-Pro-Instalator.exe` v Releases):
+
+- **Stiahnuť** – odkaz z YouTube, SoundCloudu, Bandcampu, Vimea… aj celé playlisty a kanály; zvuk
+  (MP3, M4A, OPUS, FLAC, WAV, WAV 48 kHz/24 bit pre Cubase) alebo video MP4 s titulkami; len úsek od–do;
+  rozdelenie videa podľa kapitol; vystrihnutie nehudobných častí (SponsorBlock); šablóna názvu.
+- **Kanály** – sledovanie kanálov a playlistov, nové videá pri spustení.
+- **Spotify** – verejný playlist/album zo Spotify sa nájde na YouTube Music a stiahne.
+- **Nástroje** – BPM a tónina (aj Camelot) a zápis do značiek; strih, fade, rovnaká hlasitosť, prevod;
+  rozdelenie na stopy cez [Demucs](https://github.com/facebookresearch/demucs) (`pip install demucs`).
+- **Knižnica** – úprava značiek, hromadné premenovanie, hľadanie duplikátov.
+- **História**, sledovanie schránky, limit rýchlosti, prihlásenie cez prehliadač (vekové obmedzenie).
+
+Spustenie zo zdrojákov: `5 - Spusti Pro.bat`, zostavenie: `4 - Vyrob Pro.bat`.
