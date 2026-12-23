@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.12.0"
+VERZIA = "1.13.0"
 
 import importlib.util
 try:
@@ -1275,7 +1275,7 @@ def stiahni_polozku(uloha, posta, zrus):
                 continue
             nazov = p.get("title", "pesnicka")
             interpreti = (p.get("artists") or [None])[0] or (p.get("artist") or "").split(",")[0].strip()
-            if interpreti and " - " not in nazov and not je_album:
+            if interpreti and " - " not in nazov:          # aj v albume: "01 Aphex Twin - Xtal"
                 nazov = f"{interpreti} - {nazov}"           # pesnička z YouTube Music: doplníme interpreta
             if volby.get("ciste_nazvy", True):
                 nazov = cisty_nazov(nazov)
@@ -1475,10 +1475,10 @@ SVETLA = {
     "tlacidlo_vypnute": "#ffffff", "text_vypnute": "#b5b5b5", "tlacidlo_okraj": "#111111",
     "riadok_vybrany": "#f4f4f4", "riadok_zmazat": "#fdeced", "riadok_aktivny": "#fafafa",
     "lista": "#e4e4e4", "obrazok": "#111111",
-    "modra": "#e3262f", "modra_hover": "#ec3e46", "modra_stlacena": "#c11c24", "modra_vypnuta": "#f4c4c6",
+    "modra": "#e3262f", "modra_hover": "#ec3e46", "modra_stlacena": "#c11c24", "modra_vypnuta": "#efefef",
     "na_akcente": "#ffffff", "modry_text": "#111111", "zelena": "#111111",
-    "cervena": "#111111", "cervena_hover": "#333333", "cervena_stlacena": "#000000",
-    "cervena_vypnuta": "#d0d0d0", "cerveny_text": "#e3262f",
+    "cervena": "#e3262f", "cervena_hover": "#ec3e46", "cervena_stlacena": "#c11c24",
+    "cervena_vypnuta": "#efefef", "cerveny_text": "#e3262f",
 }
 TMAVA = {
     "pozadie": "#000000", "text": "#ffffff", "sivy": "#8a8a8a", "napoveda": "#5c5c5c",
@@ -1487,23 +1487,23 @@ TMAVA = {
     "tlacidlo_vypnute": "#000000", "text_vypnute": "#4a4a4a", "tlacidlo_okraj": "#5c5c5c",
     "riadok_vybrany": "#161616", "riadok_zmazat": "#2a0d0e", "riadok_aktivny": "#0c0c0c",
     "lista": "#2a2a2a", "obrazok": "#ffffff",
-    "modra": "#ffffff", "modra_hover": "#e6e6e6", "modra_stlacena": "#cccccc", "modra_vypnuta": "#2a2a2a",
+    "modra": "#ffffff", "modra_hover": "#e6e6e6", "modra_stlacena": "#cccccc", "modra_vypnuta": "#1a1a1a",
     "na_akcente": "#000000", "modry_text": "#ffffff", "zelena": "#ffffff",
     "cervena": "#ff3b30", "cervena_hover": "#ff5a50", "cervena_stlacena": "#d92b21",
-    "cervena_vypnuta": "#2a0d0e", "cerveny_text": "#ff5a50",
+    "cervena_vypnuta": "#1a1a1a", "cerveny_text": "#ff5a50",
 }
 F = dict(SVETLA)
 PISMO = "Segoe UI"
 
 # Pomenované písma: keď zmeníme ich veľkosť, zmení sa naraz v celom okne.
-VELKOSTI = {"maly": 10, "normal": 12, "pole": 16, "tlacidlo": 13, "nadpis": 26,
+VELKOSTI = {"maly": 10, "normal": 12, "pole": 16, "tlacidlo": 13, "nadpis": 18, "velky": 26,
             "zalozka": 12, "zalozka_hrube": 12, "hrube": 12}
 
 
 def vytvor_pisma(okno):
     pisma = {}
     for meno, velkost_p in VELKOSTI.items():
-        hrube = meno in ("tlacidlo", "nadpis", "zalozka_hrube", "hrube")
+        hrube = meno in ("tlacidlo", "nadpis", "velky", "zalozka_hrube", "hrube")
         pisma[meno] = tkfont.Font(okno, name=f"p_{meno}", family=PISMO, size=velkost_p,
                                   weight="bold" if hrube else "normal")
     return pisma
@@ -1528,7 +1528,7 @@ def nastav_styl(okno, zvacsenie=1.0):
                 font=("p_hrube"))
     s.configure("Detail.TLabel", font="p_hrube")
     s.configure("Sekcia.TLabel", foreground=F["sivy"], font="p_maly")
-    s.configure("Velky.TLabel", font="p_nadpis")
+    s.configure("Velky.TLabel", font="p_velky")
     s.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
     s.configure("Detail.TButton", padding=(10, 5))
 
@@ -1555,9 +1555,36 @@ def nastav_styl(okno, zvacsenie=1.0):
                     lightcolor=F["pozadie"], darkcolor=F["pozadie"], insertcolor=F["text"])
         s.map(widget, fieldbackground=[("readonly", F["pozadie"])], selectbackground=[("readonly", F["pozadie"])],
               selectforeground=[("readonly", F["text"])], foreground=[("readonly", F["text"])],
-              bordercolor=[("focus", F["modra"])], lightcolor=[("focus", F["modra"])],
+              bordercolor=[("focus", F["text"])], lightcolor=[("focus", F["text"])],
               background=[("active", F["tlacidlo_hover"])])
     s.configure("Hladat.TCombobox", padding=(10, 7))
+    # plochá šípka roletky (bez sivého "Windows 95" pásika)
+    # vlastná šípka roletky: tenká "v" bez rámika (obrázok sa nakreslí podľa farby režimu)
+    w, h = px(18), px(10)
+    sipka = tk.PhotoImage(master=okno, width=w, height=h)
+    farba = F["sivy"]
+    for x in range(px(10)):
+        y = min(x, px(10) - 1 - x) * h // px(5) if px(5) else 0
+        for hr in range(max(1, px(2) // 1)):
+            if 0 <= y + hr < h:
+                sipka.put(farba, (px(2) + x, min(h - 1, y + hr)))
+    okno._sipka = sipka                       # aby obrázok nezmizol (garbage collector)
+    meno_prvku = f"Plocha{F['pozadie'][1:]}.downarrow"
+    try:
+        s.element_create(meno_prvku, "image", sipka, sticky="")
+    except tk.TclError:
+        pass
+    s.layout("TCombobox", [("Combobox.field", {"sticky": "nswe", "children": [
+        ("Combobox.padding", {"sticky": "nswe", "children": [
+            (meno_prvku, {"side": "right", "sticky": "ns"}),
+            ("Combobox.textarea", {"sticky": "nswe"})]})]})])
+    s.layout("Hladat.TCombobox", s.layout("TCombobox"))
+    s.layout("Volba.TCombobox", s.layout("TCombobox"))
+    s.configure("Volba.TCombobox", bordercolor=F["pozadie"], padding=(8, 4))
+    s.map("Volba.TCombobox", bordercolor=[("focus", F["pozadie"])], lightcolor=[("focus", F["pozadie"])])
+    s.configure("TCombobox", arrowsize=px(12))
+    s.map("TCombobox", background=[("active", F["pozadie"]), ("!active", F["pozadie"])],
+          arrowcolor=[("disabled", F["text_vypnute"]), ("!disabled", F["sivy"])])
 
     s.configure("TCheckbutton", background=F["pozadie"], foreground=F["text"], font="p_maly",
                 indicatorbackground=F["pozadie"], indicatorforeground=F["text"], upperbordercolor=F["pole_okraj"],
@@ -1773,15 +1800,22 @@ class Aplikacia(tk.Tk):
         self.volby_ram = ttk.Frame(spodok)
         self.volby_ram.pack(fill="x")
         ttk.Label(self.volby_ram, text="Uložiť na", style="Maly.TLabel").pack(side="left")
-        self.menu_kluc = ttk.Combobox(self.volby_ram, textvariable=self.kluc, state="readonly",
-                                      font="p_maly", width=24)
-        self.menu_kluc.pack(side="left", padx=(8, 24))
+        # roletky v tenkom rámiku (ttk "clam" pri readonly nekreslí pravý okraj)
+        self.ramiky = []
+        ram_k = self.ramik(self.volby_ram)
+        ram_k.pack(side="left", padx=(8, 24))
+        self.menu_kluc = ttk.Combobox(ram_k, textvariable=self.kluc, state="readonly",
+                                      font="p_maly", width=24, style="Volba.TCombobox")
+        self.menu_kluc.pack()
         self.menu_kluc.bind("<<ComboboxSelected>>", self.zmena_ciela)
         self.format_napis = ttk.Label(self.volby_ram, text="Formát", style="Maly.TLabel")
         self.format_napis.pack(side="left")
-        self.menu_format = ttk.Combobox(self.volby_ram, textvariable=self.format, state="readonly",
-                                        font="p_maly", width=12, values=[f[0] for f in FORMATY])
-        self.menu_format.pack(side="left", padx=(8, 0))
+        self.ram_format = self.ramik(self.volby_ram)
+        self.ram_format.pack(side="left", padx=(8, 0))
+        self.menu_format = ttk.Combobox(self.ram_format, textvariable=self.format, state="readonly",
+                                        font="p_maly", width=12, values=[f[0] for f in FORMATY],
+                                        style="Volba.TCombobox")
+        self.menu_format.pack()
         self.tl_odober = ttk.Label(self.volby_ram, text="⏏ Odobrať kľúč", style="Odkaz.TLabel", cursor="hand2")
         self.tl_odober.bind("<Button-1>", lambda e: self.odober())
 
@@ -1836,20 +1870,21 @@ class Aplikacia(tk.Tk):
         banner_zavri.bind("<Button-1>", lambda e: self.banner.pack_forget())
         self.banner_akcia = ttk.Label(self.banner, text="Aktualizovať", style="BannerOdkaz.TLabel", cursor="hand2")
         self.banner_akcia.pack(side="right", padx=(0, 18))
-        self.banner_akcia.bind("<Button-1>", lambda e: self.aktualizuj_program())
+        self.banner_akcia.bind("<Button-1>", lambda e: self.klik_banner())
+        self.banner_ucel = "aktualizacia"
 
         # ----- hlavička: nadpis, záložky, tmavý režim, písmo
         hore = self.hore = ttk.Frame(obsah)
         hore.pack(fill="x")
         self.tk_prvok(tk.Frame(obsah, height=2), bg="text").pack(fill="x", pady=(14, 0))
         ttk.Label(hore, text=NAZOV, style="Nadpis.TLabel").pack(side="left")
-        self.tl_pismo = self.tk_prvok(tk.Label(hore, text="Aa", font="p_zalozka", cursor="hand2"), fg="sivy")
+        self.tl_pismo = self.tk_prvok(tk.Label(hore, text="Aa Písmo", font="p_maly", cursor="hand2"), fg="sivy")
         self.tl_pismo.pack(side="right", padx=(18, 0))
         self.tl_pismo.bind("<Button-1>", lambda e: self.prepni_pismo())
-        tl_cela = self.tk_prvok(tk.Label(hore, text="⛶", font="p_zalozka", cursor="hand2"), fg="sivy")
+        tl_cela = self.tk_prvok(tk.Label(hore, text="⛶ Celá obrazovka", font="p_maly", cursor="hand2"), fg="sivy")
         tl_cela.pack(side="right", padx=(18, 0))
         tl_cela.bind("<Button-1>", lambda e: self.cela_obrazovka())
-        self.tl_rezim = self.tk_prvok(tk.Label(hore, text="☾", font="p_zalozka", cursor="hand2"), fg="sivy")
+        self.tl_rezim = self.tk_prvok(tk.Label(hore, text="☾ Tmavé", font="p_maly", cursor="hand2"), fg="sivy")
         self.tl_rezim.pack(side="right", padx=(26, 0))
         self.tl_rezim.bind("<Button-1>", lambda e: self.prepni_tmavy())
         self.zalozky = {}
@@ -1980,11 +2015,13 @@ class Aplikacia(tk.Tk):
         self.configure(bg=F["pozadie"])
         if hasattr(self, "posuvnik_cas"):
             self.posuvnik_cas.prekresli()
+        for ram in getattr(self, "ramiky", []):
+            ram.configure(highlightbackground=F["pole_okraj"], highlightcolor=F["pole_okraj"], bg=F["pozadie"])
         for widget, bg, fg in self.tk_prvky:
             widget.configure(bg=F[bg])
             if fg:
                 widget.configure(fg=F[fg])
-        self.tl_rezim.configure(text="☀" if self.tmavy else "☾")
+        self.tl_rezim.configure(text="☀ Svetlé" if self.tmavy else "☾ Tmavé")
         self.menu.configure(bg=F["pozadie"], fg=F["text"], activebackground=F["modra"], activeforeground=F["na_akcente"])
         for box in (self.pole, self.menu_kluc, self.menu_format):
             roletka = box.tk.call("ttk::combobox::PopdownWindow", box)
@@ -2163,7 +2200,7 @@ class Aplikacia(tk.Tk):
             self.tabulka.column("#0", width=0, minwidth=0)
             self.tabulka.column("kanal", width=px(260))
             self.format_napis.pack_forget()
-            self.menu_format.pack_forget()
+            self.ram_format.pack_forget()
             self.zastav_ukazku()
             self.nacitaj_kluc()
         else:
@@ -2172,8 +2209,8 @@ class Aplikacia(tk.Tk):
             self.tabulka.column("#0", width=OBRAZOK[0] + px(22), minwidth=OBRAZOK[0] + px(22))
             self.tabulka.column("kanal", width=px(190))
             if not self.format_napis.winfo_ismapped():
-                self.format_napis.pack(side="left", after=self.menu_kluc)
-                self.menu_format.pack(side="left", padx=(8, 0), after=self.format_napis)
+                self.format_napis.pack(side="left", after=self.menu_kluc.master)
+                self.ram_format.pack(side="left", padx=(8, 0), after=self.format_napis)
             if predosly != hodnota:
                 self.zatvor_album(obnov=False)
                 self.vysledky = []          # pri zmene záložky začíname s prázdnym zoznamom
@@ -2275,6 +2312,12 @@ class Aplikacia(tk.Tk):
         self.ukaz_detail()
         self.obnov_nadpis_vysledkov()
 
+    def ramik(self, rodic):
+        ram = tk.Frame(rodic, highlightthickness=1, bd=0, highlightbackground=F["pole_okraj"],
+                       highlightcolor=F["pole_okraj"])
+        self.ramiky.append(ram)
+        return ram
+
     def obnov_nadpis_vysledkov(self):
         """Veľký nadpis s tým, čo hľadáš, a počtom výsledkov (len pri hľadaní)."""
         text = self.pole.get().strip()
@@ -2296,8 +2339,10 @@ class Aplikacia(tk.Tk):
             if self.rezim.get() == "kluc":
                 text = "Na kľúči zatiaľ nie je žiadna hudba." if self.ciel() else "Zastrč USB kľúč."
             else:
-                text = "▶ vypočuť     ☐ vybrať"
+                text = ("Napíš hore meno speváka alebo pesničky a stlač Hľadať.\n\n"
+                        "▶  vypočuť ukážku          ☐  vybrať na stiahnutie")
         self.prazdny.configure(text=text)
+        self.prazdny.configure(justify="center")
         self.prazdny.place(relx=0.5, rely=0.45, anchor="center")
 
     def oznac_uz_mame(self):
@@ -2407,7 +2452,7 @@ class Aplikacia(tk.Tk):
             self.tabulka.set(str(i), "vyber", "☐")
         else:
             self.vybrane.add(i)
-            self.tabulka.set(str(i), "vyber", "☑")
+            self.tabulka.set(str(i), "vyber", "✕" if self.rezim.get() == "kluc" else "☑")
             if getattr(self, "zo_zivo", False) and self.rezim.get() != "kluc" and getattr(self, "posledne_hladane", None):
                 self.pridaj_do_historie(self.posledne_hladane)   # niečo si vybral -> hľadanie stálo za to
                 self.zo_zivo = False
@@ -2418,10 +2463,11 @@ class Aplikacia(tk.Tk):
         n = len(self.vybrane)
         if self.rezim.get() == "kluc":
             self.tl_hlavne.configure(style="Zmazat.TButton",
-                                     text=f"Zmazať z kľúča  ({n})" if n else "Zmazať z kľúča")
+                                     text=f"Zmazať z kľúča  ({n})" if n else "Klikni na pesničky, ktoré chceš zmazať")
         else:
             slovo = "Pridať do fronty" if self.v_procese else "Stiahnuť"
-            self.tl_hlavne.configure(style="Hlavne.TButton", text=f"{slovo}  ({n})" if n else slovo)
+            self.tl_hlavne.configure(style="Hlavne.TButton",
+                                     text=f"{slovo}  ({n})" if n else "Vyber pesničky ☐ a potom stiahni")
         self.tl_hlavne.state(["!disabled"] if n else ["disabled"])
         self.tl_hladaj.state(["!disabled"])
 
@@ -3185,7 +3231,9 @@ class Aplikacia(tk.Tk):
                 self.stav.configure(text=f"Uložené: {v['subory']}. Nepodarilo sa: {len(v['chyby'])}.",
                                     foreground=F["cerveny_text"])
                 messagebox.showwarning(NAZOV, "Toto sa nepodarilo stiahnuť:\n\n" + "\n".join(v["chyby"][:10]))
-            elif v["subory"]:
+            if v["subory"] and self.vybrany_usb():
+                self.ukaz_hotovo(v["subory"])
+            if v["subory"] and not v["chyby"]:
                 self.stav.configure(text=f"✓ Hotovo – uložené: {v['subory']}. Otvoriť priečinok ›",
                                     foreground=F["zelena"], cursor="hand2")
                 self.stav.bind("<Button-1>", lambda e: (self.otvor_ciel(), self.stav.configure(cursor="")))
@@ -3473,7 +3521,7 @@ class Aplikacia(tk.Tk):
         celkom, pouzite, volne = self.disk
         self.b_kluc_nazov.configure(text=f"{usb[1]}  ({usb[0][:2]})" if usb else self.ciel())
         self.b_kluc_lista["value"] = pouzite * 100 / celkom if celkom else 0
-        pesniciek = len(self.uz_mame[0])
+        pesniciek = len(subory_na_kluci(self.ciel()))     # skutočný počet súborov (aj v priečinkoch)
         self.b_kluc_text.configure(text=f"Použité {velkost(pouzite)} z {velkost(celkom)}\n"
                                         f"Pesničiek na kľúči: {pesniciek}")
         self.b_kluc_otvor.pack(anchor="w", pady=(4, 0), after=self.b_kluc_text)
@@ -3520,6 +3568,22 @@ class Aplikacia(tk.Tk):
     # =====================================================================
     # Automatická aktualizácia programu
     # =====================================================================
+    def klik_banner(self):
+        if self.banner_ucel == "odober":
+            self.banner.pack_forget()
+            self.odober()
+        else:
+            self.aktualizuj_program()
+
+    def ukaz_hotovo(self, pocet):
+        """Po stiahnutí veľký pruh: hotovo + bezpečne odobrať kľúč (posledný a dôležitý krok)."""
+        self.banner_ucel = "odober"
+        slovo = kusov(pocet, "pesnička je", "pesničky sú", "pesničiek je")
+        self.banner_text.configure(text=f"✓ Hotovo – {slovo} na kľúči. Pred vytiahnutím ho bezpečne odober.")
+        self.banner_akcia.configure(text="Odobrať kľúč")
+        if not self.banner.winfo_ismapped():
+            self.banner.pack(fill="x", pady=(0, 18), before=self.hore)
+
     def aktualizuj_program(self):
         if not self.nova_verzia:
             return
@@ -3775,6 +3839,7 @@ class Aplikacia(tk.Tk):
                 elif druh == "nova_verzia":
                     self.nova_verzia = sprava[1]
                     self.banner_text.configure(text=f"Je dostupná nová verzia programu ({self.nova_verzia['nazov']}).")
+                    self.banner_ucel = "aktualizacia"
                     self.banner_akcia.configure(text="Aktualizovať")
                     self.banner.pack(fill="x", pady=(0, 18), before=self.hore)
 
@@ -3786,6 +3851,7 @@ class Aplikacia(tk.Tk):
 
                 elif druh == "chyba_aktualizacie":
                     self.banner_text.configure(text="Aktualizácia sa nepodarila.")
+                    self.banner_ucel = "aktualizacia"
                     self.banner_akcia.configure(text="Skúsiť znova")
                     messagebox.showerror(NAZOV, f"Aktualizácia sa nepodarila:\n{sprava[1]}")
 
