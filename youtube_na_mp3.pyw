@@ -7,7 +7,7 @@ a stiahne ich na USB kľúč vo formáte, ktorý zahrá autorádio.
 Časti programu:
   1. tkinter + ttk -> okno v štýle Windows 10 (svetlé aj tmavé)
   2. yt-dlp        -> vyhľadávanie a sťahovanie z YouTube
-  3. ffmpeg        -> prevod formátov + rovnaká hlasitosť (filter loudnorm)
+  3. ffmpeg        -> prevod formátov + rovnaká hlasitosť (meranie ebur128 + zosilnenie)
   4. pygame        -> prehrávač ukážky (pauza, posúvanie)
   5. Pillow        -> obrázky pesničiek a albumov v zozname
   6. vlákna+queue  -> pomalé veci bežia "bokom", aby okno nezamrzlo
@@ -41,7 +41,7 @@ import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
 
 NAZOV = "YouTube na MP3"
-VERZIA = "1.13.0"
+VERZIA = "1.14.0"
 
 import importlib.util
 try:
@@ -605,7 +605,8 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True, cislo=0):
         adresa_music = f"https://music.youtube.com/search?q={q}#{'albums' if albumy else 'songs'}"
         vlakna = ThreadPoolExecutor(2)                   # obe hľadania bežia súčasne
         try:
-            buduce_yt = vlakna.submit(_hladaj_raz, adresa_yt, pocet)
+            # Najprv len YouTube Music (rýchla priama otázka). yt-dlp je na starom PC ťažké (rieši
+            # JavaScript cez deno) – spustíme ho, len keď YouTube Music nestačí.
             buduce_music = (vlakna.submit(ytm_hladaj, hladane, "albums" if albumy else "songs", pocet)
                             if youtube_music else None)
             zaznamy_music = []
@@ -625,7 +626,7 @@ def vyhladaj(hladane, albumy, pocet, posta, youtube_music=True, cislo=0):
                 zaznamy_yt = []
             else:
                 try:
-                    zaznamy_yt = buduce_yt.result()
+                    zaznamy_yt = _hladaj_raz(adresa_yt, pocet)
                 except Exception:
                     if not zaznamy_music:
                         raise
@@ -1195,6 +1196,38 @@ class Zrusene(Exception):
     pass
 
 
+def zmeraj_hlasitost(subor):
+    """Integrovaná hlasitosť v LUFS (ako loudnorm, ale len meranie – oveľa rýchlejšie)."""
+    vystup = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", subor, "-vn",
+                             "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+                            capture_output=True, text=True, errors="replace", creationflags=BEZ_OKNA).stderr
+    hodnoty = re.findall(r"I:\s+(-?[\d.]+) LUFS", vystup)
+    return float(hodnoty[-1]) if hodnoty else None
+
+
+def meranie_hlasitosti(ydl, ciel_lufs):
+    """Spracovanie pre yt-dlp, ktoré beží PRED prevodom: zmeria pesničku a nastaví zosilnenie."""
+    from yt_dlp.postprocessor.common import PostProcessor
+
+    class Meranie(PostProcessor):
+        def run(self, info):
+            argumenty = ["-ar", "44100"]
+            try:
+                lufs = zmeraj_hlasitost(info["filepath"])
+                if lufs is not None and lufs > -70:
+                    zisk = max(-20.0, min(24.0, ciel_lufs - lufs))
+                    # alimiter: keď zosilnenie vytiahne špičky nad 0 dB, jemne ich stlačí (bez praskania)
+                    argumenty = ["-af", f"volume={zisk:.2f}dB,alimiter=limit=0.95:attack=5:release=50:level=disabled",
+                                 "-ar", "44100"]
+                    log.info("Hlasitosť %.1f LUFS -> zosilnenie %+.1f dB", lufs, zisk)
+            except Exception:
+                log.warning("Meranie hlasitosti zlyhalo", exc_info=True)
+            self._downloader.params.setdefault("postprocessor_args", {})["extractaudio"] = argumenty
+            return [], info
+
+    return Meranie(ydl)
+
+
 def stiahni_polozku(uloha, posta, zrus):
     """Stiahne jednu pesničku alebo celý album. Vráti počet uložených súborov."""
     polozka, cielovy_priecinok, volby = uloha["polozka"], uloha["ciel"], uloha["volby"]
@@ -1238,15 +1271,23 @@ def stiahni_polozku(uloha, posta, zrus):
     if volby.get("obal", True) and kodek != "wav":
         n["writethumbnail"] = True              # obrázok sa uloží vedľa ako ID.webp / ID.jpg
     if volby["hlasitost"]:
-        # loudnorm zjednotí hlasitosť; vnútorne prevzorkuje zvuk, preto vraciame 44100 Hz
-        n["postprocessor_args"] = {"extractaudio": ["-af", f"loudnorm=I={volby['lufs']}:TP=-1.5:LRA=11",
-                                                    "-ar", "44100"]}
+        # Rovnaká hlasitosť RÝCHLO: filter loudnorm vnútorne prevzorkuje na 192 kHz a na starom PC
+        # je veľmi pomalý. Namiesto neho hlasitosť najprv len zmeriame (ebur128 – rýchle) a pri
+        # prevode ju posunieme obyčajným zosilnením (volume) + jemným limiterom proti skresleniu.
+        n["postprocessor_args"] = {"extractaudio": ["-ar", "44100"]}
+        n["postprocessors"] = []                          # pridáme ich nižšie v správnom poradí
 
     try:
         if zrus.is_set():
             raise Zrusene()
         try:
             with yt_dlp.YoutubeDL(n) as ydl:
+                if volby["hlasitost"]:
+                    ydl.add_post_processor(meranie_hlasitosti(ydl, volby["lufs"]), when="post_process")
+                    for pp in spracovanie:
+                        trieda = yt_dlp.postprocessor.get_postprocessor(pp["key"])
+                        argumenty = {k: v for k, v in pp.items() if k != "key"}
+                        ydl.add_post_processor(trieda(ydl, **argumenty), when="post_process")
                 info = ydl.extract_info(polozka["odkaz"], download=True)
         except yt_dlp.utils.DownloadCancelled:
             raise Zrusene()
@@ -2583,7 +2624,7 @@ class Aplikacia(tk.Tk):
             return
         if getattr(self, "casovac_hladania", None):
             self.after_cancel(self.casovac_hladania)
-        self.casovac_hladania = self.after(600, lambda: self.hladaj(zo_zivo=True))
+        self.casovac_hladania = self.after(900, lambda: self.hladaj(zo_zivo=True))   # počká, kým dopíše
 
     def hladaj(self, zo_zivo=False):
         if getattr(self, "casovac_hladania", None):
